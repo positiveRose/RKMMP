@@ -1,0 +1,197 @@
+"""DeepSeek Chat Completions with an explicit destination and no SDK fallback."""
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from hashlib import sha256
+from http.client import HTTPException
+import json
+from math import isfinite
+import os
+from random import uniform
+import re
+from time import sleep
+from urllib.error import HTTPError, URLError
+from urllib.request import ProxyHandler, Request, build_opener
+
+from src.rag.answers import NoRedirect
+
+URL = "https://api.deepseek.com/chat/completions"
+MODEL = "deepseek-flash"
+GEN_INPUT_BYTES = 12_000
+GEN_OUTPUT = 768
+JUDGE_INPUT_BYTES = 64_000
+JUDGE_OUTPUT = 3072
+FRAMING_ESTIMATE = 1024
+REPAIR = "\nВерни один непустой JSON-объект строго по заданным полям."
+STOP_MESSAGES = {
+    400: "DeepSeek отклонил параметры запроса", 401: "DeepSeek отклонил ключ",
+    402: "DeepSeek сообщил о недостатке средств", 403: "DeepSeek запретил доступ",
+    404: "DeepSeek не нашёл модель или метод", 422: "DeepSeek отклонил формат запроса",
+    429: "DeepSeek ограничил частоту запросов",
+}
+
+
+class DeepSeekError(RuntimeError):
+    def __init__(self, code, message):
+        self.code = code
+        super().__init__(message)
+
+
+def json_object(raw):
+    def unique(pairs):
+        data = dict(pairs)
+        if len(data) != len(pairs):
+            raise ValueError("Повторяющийся ключ JSON")
+        return data
+
+    def invalid_constant(_):
+        raise ValueError("Недопустимая константа JSON")
+
+    value = json.loads(raw, object_pairs_hook=unique, parse_constant=invalid_constant)
+    if type(value) is not dict:
+        raise ValueError("Ожидался JSON-объект")
+    return value
+
+
+def retry_after(value):
+    if not value:
+        return 0
+    try:
+        if value.isascii() and value.isdigit():
+            return float(value)
+        when = parsedate_to_datetime(value)
+        return max(0, (when - datetime.now(timezone.utc)).total_seconds())
+    except (ValueError, OverflowError, TypeError):
+        return 0
+
+
+def ask_messages(system, user):
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+
+class DeepSeek:
+    def __init__(self, ledger, model=MODEL, *, timeout=60, max_input=GEN_INPUT_BYTES,
+                 max_output=GEN_OUTPUT, role="generator"):
+        if model != MODEL:
+            raise DeepSeekError("model", "В этой конфигурации разрешена только deepseek-flash")
+        if not isfinite(timeout) or timeout <= 0 or not 1 <= max_input <= JUDGE_INPUT_BYTES or not 1 <= max_output <= JUDGE_OUTPUT:
+            raise ValueError("Некорректные лимиты DeepSeek")
+        self.model = model
+        self.timeout = timeout
+        self.max_input = max_input
+        self.max_output = max_output
+        if role not in ("generator", "judge"):
+            raise ValueError("Неизвестная роль DeepSeek")
+        self.role = role
+        self.ledger = ledger
+        self.opener = build_opener(ProxyHandler({}), NoRedirect())
+
+    @staticmethod
+    def require_key():
+        key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+        if not key:
+            raise DeepSeekError("missing_key", "Задайте DEEPSEEK_API_KEY в терминале запуска")
+        if not key.isascii() or any(not 33 <= ord(char) <= 126 for char in key):
+            raise DeepSeekError("bad_key", "Некорректный формат DEEPSEEK_API_KEY")
+        return key
+
+    def payload(self, prompt, max_tokens, *, repair=False):
+        system, user = prompt
+        return json.dumps(dict(model=self.model, messages=ask_messages(system + (REPAIR if repair else ""), user),
+                               thinking={"type": "disabled"}, response_format={"type": "json_object"},
+                               max_tokens=max_tokens, stream=False), ensure_ascii=False,
+                          separators=(",", ":")).encode("utf-8")
+
+    def count(self, prompt):
+        return len(self.payload(prompt, self.max_output, repair=True))
+
+    def complete(self, prompt, max_tokens, validator, scope):
+        if not 1 <= max_tokens <= self.max_output or self.count(prompt) > self.max_input:
+            raise DeepSeekError("size", "Запрос превышает лимит DeepSeek")
+        original = self.payload(prompt, max_tokens)
+        job = sha256(scope.encode() + b"\0" + original).hexdigest()
+        prefix = scope.partition(":")[0]
+        group = prefix if re.fullmatch(r"[a-f0-9]{64}|streamlit-grounded-v1", prefix) else ""
+        key = self.require_key()
+        repair = False
+        # A single temporary retry or one schema repair per invocation.
+        for index in range(2):
+            body = self.payload(prompt, max_tokens, repair=repair)
+            if key in body.decode("utf-8") or key in prompt[0] or key in prompt[1]:
+                raise DeepSeekError("secret_in_input", "Запрос содержит секрет и заблокирован")
+            attempt, cached = self.ledger.reserve(job, len(body) + FRAMING_ESTIMATE, max_tokens,
+                                                  group=group, role=self.role)
+            if cached is not None:
+                return validator(cached["content"]), cached
+            request = Request(URL, data=body, headers={"Content-Type": "application/json; charset=utf-8",
+                              "Accept": "application/json", "Authorization": "Bearer " + key})
+            usage = None
+            try:
+                with self.opener.open(request, timeout=self.timeout) as response:
+                    raw = response.read(256_001)
+                    if len(raw) > 256_000:
+                        raise ValueError("HTTP-ответ превышает лимит")
+                    envelope = json_object(raw.decode("utf-8", errors="strict"))
+                report = envelope.get("usage")
+                if isinstance(report, dict):
+                    pair = report.get("prompt_tokens"), report.get("completion_tokens")
+                    if all(type(n) is int and 0 <= n <= 10_000_000 for n in pair) and pair[0] > 0:
+                        usage = pair
+                if usage is None:
+                    raise DeepSeekError("usage", "DeepSeek не вернул пригодный usage")
+                choice, = envelope["choices"]
+                finish = choice["finish_reason"]
+                if finish != "stop":
+                    raise DeepSeekError("finish", "DeepSeek остановил генерацию до полного ответа")
+                content = choice["message"]["content"]
+                if type(content) is not str or not content.strip():
+                    raise ValueError("Пустой content")
+                if key in content or key in json.dumps(json_object(content), ensure_ascii=False):
+                    raise DeepSeekError("secret_in_output", "DeepSeek вернул секрет. Ответ заблокирован")
+                if usage[1] > max_tokens:
+                    raise DeepSeekError("usage_limit", "Usage выхода превысил лимит")
+                checked = validator(content)
+            except HTTPError as error:
+                with error:
+                    status = error.code
+                    delay = retry_after(error.headers.get("Retry-After") if error.headers else None)
+                rejected = status in STOP_MESSAGES or 300 <= status <= 399
+                self.ledger.finish(attempt, "error" if rejected else "unknown", f"http_{status}")
+                if status == 429 and index == 0 and delay <= 20:
+                    sleep(max(delay, 1) + uniform(0, 0.25))
+                    continue
+                raise DeepSeekError(f"http_{status}", STOP_MESSAGES.get(
+                    status, f"DeepSeek вернул HTTP {status}. Проверьте журнал попыток.")) from None
+            except (OSError, URLError, HTTPException) as error:
+                code = "timeout" if isinstance(getattr(error, "reason", error), TimeoutError) else "connection"
+                self.ledger.finish(attempt, "unknown", code)
+                raise DeepSeekError(code, "Ответ DeepSeek потерян или недоступен. Списание неизвестно.") from None
+            except DeepSeekError as error:
+                self.ledger.finish(attempt, "error" if usage else "unknown", error.code, usage=usage)
+                raise error from None
+            except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+                self.ledger.finish(attempt, "error" if usage else "unknown", "invalid_json", usage=usage)
+                if usage and index == 0:
+                    repair = True
+                    continue
+                raise DeepSeekError("invalid_json", "DeepSeek вернул повреждённый или несогласованный JSON") from None
+            result = dict(content=content, input_tokens=usage[0], output_tokens=usage[1], finish_reason="stop")
+            self.ledger.finish(attempt, "succeeded", "stop", usage=usage, result=result)
+            return checked, result
+
+
+class DeepSeekBackend:
+    def __init__(self, client, scope):
+        self.client = client
+        self.scope = scope
+        # AnswerGenerator reserves output tokens separately. Our input unit is serialized bytes.
+        self.context_limit = client.max_input + client.max_output
+
+    @staticmethod
+    def render(system, user):
+        return system, user
+
+    def count(self, prompt):
+        return self.client.count(prompt)
+
+    def generate_validated(self, prompt, max_tokens, validator):
+        return self.client.complete(prompt, max_tokens, validator, self.scope)

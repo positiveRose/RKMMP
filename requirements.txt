@@ -1,0 +1,10 @@
+# Choose the supported PyTorch wheel index before installing this file.
+-r requirements-core.txt
+huggingface-hub==2.4.0
+torch==2.11.0
+torchaudio==2.11.0
+pyannote.audio==4.0.7
+faster-whisper==1.2.1
+ctranslate2==4.9.0
+# faster-whisper 1.2.1 requires the metadata_errors option removed in PyAV 19.
+av==18.1.0

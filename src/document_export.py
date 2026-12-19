@@ -1,0 +1,61 @@
+from datetime import datetime
+from pathlib import Path
+import json
+import re
+import uuid
+from src.models import Dialogue
+
+
+def timestamp(seconds):
+    ms = round(seconds * 1000)
+    hours, rest = divmod(ms, 3600000)
+    minutes, rest = divmod(rest, 60000)
+    sec, ms = divmod(rest, 1000)
+    return f'{hours:02d}:{minutes:02d}:{sec:02d}.{ms:03d}'
+
+
+def plain_text(dialogue):
+    lines = [f'Расшифровка: {dialogue.source}', f'Дата обработки: {dialogue.processed_at}',
+             f'Длительность: {timestamp(dialogue.duration)}', f'Число говорящих: {len(dialogue.speakers)}', '']
+    for warning in dialogue.metadata.get('warnings', []):
+        lines.extend([f'Предупреждение: {warning}', ''])
+    for s in dialogue.segments:
+        name = dialogue.speakers.get(s.speaker, 'Говорящий не определён')
+        flags = (' [неуверенное назначение]' if s.uncertain else '') + (' [перекрытие речи]' if s.overlapping_speakers else '')
+        lines.extend([f'[{timestamp(s.start)} – {timestamp(s.end)}] {name} ({s.speaker or "UNKNOWN"}){flags}:', s.text, ''])
+    unaligned = dialogue.metadata.get('unaligned_asr', [])
+    if not dialogue.segments and not unaligned:
+        lines.append('Речь не распознана.')
+    if unaligned:
+        lines.extend(['Текст ASR без пригодных временных меток (говорящий не назначен):', ''])
+        for item in unaligned:
+            lines.extend([item['text'], ''])
+    return '\n'.join(lines)
+
+
+def export_documents(dialogue: Dialogue, output_dir: Path):
+    from docx import Document
+    # Revalidate edited data before writing.
+    Dialogue.from_dict(dialogue.to_dict())
+    output_dir.mkdir(parents=True, exist_ok=True)
+    safe = re.sub(r'[^\w.-]+', '_', Path(dialogue.source).stem, flags=re.UNICODE)[:70] or 'recording'
+    folder = output_dir / f'{safe}_{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex}'
+    folder.mkdir(exist_ok=False)
+    text = plain_text(dialogue)
+    paths = {ext: folder / f'transcript.{ext}' for ext in ('docx', 'txt', 'json')}
+    try:
+        paths['txt'].write_text(text, encoding='utf-8')
+        paths['json'].write_text(json.dumps(dialogue.to_dict(), ensure_ascii=False, indent=2, allow_nan=False), encoding='utf-8')
+        document = Document()
+        document.add_heading(re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f]', '', f'Расшифровка: {dialogue.source}'), 0)
+        for line in text.splitlines()[1:]:
+            p = document.add_paragraph()
+            # XML disallows some control characters found in user edits/filenames.
+            p.add_run(re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f]', '', line))
+        document.save(paths['docx'])
+    except Exception:
+        for path in paths.values():
+            path.unlink(missing_ok=True)
+        folder.rmdir()
+        raise
+    return paths

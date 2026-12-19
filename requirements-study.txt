@@ -1,0 +1,4 @@
+python-dotenv==1.2.4
+numpy==2.5.5
+ragas==0.4.4
+pydantic==2.14.4
