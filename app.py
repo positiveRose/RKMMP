@@ -7,7 +7,9 @@ from src.audio_processor import SUPPORTED
 from src.document_export import export_documents, timestamp
 from src.models import Dialogue
 from src.pipeline import process_recording
+from src.observability import error_type, observe, start_metrics_server
 
+start_metrics_server()
 st.set_page_config(page_title='РКММП — анализ диалогов', layout='wide')
 st.title('Распознавание речевых диалогов')
 st.caption('Базовая версия · локальная обработка · русский язык')
@@ -25,12 +27,20 @@ with processing:
         context = st.checkbox('Учитывать текст предыдущего сегмента', value=False)
     if st.button('Начать обработку', disabled=uploaded is None, type='primary'):
         try:
-            folder = INPUTS / uuid.uuid4().hex
-            folder.mkdir(parents=True, exist_ok=False)
-            name = Path(uploaded.name.replace('\\', '/')).name
-            source = folder / name
-            with source.open('xb') as handle:
-                handle.write(uploaded.getbuffer())
+            with observe("audio_upload"):
+                folder = INPUTS / uuid.uuid4().hex
+                folder.mkdir(parents=True, exist_ok=False)
+                name = Path(uploaded.name.replace('\\', '/')).name
+                if not name or name in {'.', '..'}:
+                    raise ValueError("Некорректное имя входного файла")
+                source = folder / name
+                staged = folder / ('upload-' + uuid.uuid4().hex + '.pending')
+                try:
+                    with staged.open('xb') as handle:
+                        handle.write(uploaded.getbuffer())
+                    staged.rename(source)
+                finally:
+                    staged.unlink(missing_ok=True)
             bar = st.progress(0, text='Подготовка')
             dialogue, paths = process_recording(source, Settings(model=model, num_speakers=count or None,
                 device=device, beam_size=beam, vad_filter=vad, condition_on_previous_text=context),
@@ -40,7 +50,7 @@ with processing:
             st.session_state['revision'] = uuid.uuid4().hex
             st.success('Готово. Откройте раздел «Результаты».')
         except Exception as exc:
-            st.error(str(exc))
+            st.error(f"Не удалось завершить операцию ({error_type(exc)}).")
 
 with results:
     if 'dialogue' not in st.session_state:
@@ -97,20 +107,27 @@ with results:
                                 original['uncertain'] = row['speaker'] is None
                             original.update(speaker=row['speaker'], text=row['text'], words=[])
                     updated['metadata']['manual_edits'] = True
-                    paths = export_documents(Dialogue.from_dict(updated), OUTPUTS)
+                    with observe("manual_export"):
+                        paths = export_documents(Dialogue.from_dict(updated), OUTPUTS)
                     st.session_state['dialogue'] = updated
                     st.session_state['paths'] = {k: str(v) for k, v in paths.items()}
                     st.session_state['revision'] = uuid.uuid4().hex
                     st.session_state['manual_export_saved'] = True
                     st.rerun()
                 except Exception as exc:
-                    st.error(str(exc))
+                    st.error(f"Не удалось завершить операцию ({error_type(exc)}).")
         elif not unaligned:
             st.info('Речь не распознана.')
         with st.expander('Перекрытия речи'):
             st.json(data['overlaps'])
         for ext, path in st.session_state.get('paths', {}).items():
             target = Path(path)
-            st.download_button(f'Скачать {ext.upper()}', target.read_bytes(), file_name=target.name,
+            try:
+                with observe("download"):
+                    payload = target.read_bytes()
+            except OSError:
+                st.warning("Экспорт временно недоступен. Сохраните новую версию или обратитесь к оператору.")
+                continue
+            st.download_button(f'Скачать {ext.upper()}', payload, file_name=target.name,
                 mime={'docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
                       'txt': 'text/plain', 'json': 'application/json'}[ext])

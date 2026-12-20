@@ -44,9 +44,12 @@ def prepare_audio(source: Path, directory: Path):
         raise RuntimeError('Превышено время преобразования FFmpeg (1 час).') from exc
     if done.returncode:
         target.unlink(missing_ok=True)
-        detail = done.stderr.decode('utf-8', errors='replace')[-1800:]
-        raise RuntimeError(f'FFmpeg не смог прочитать аудиодорожку: {detail}')
-    info = sf.info(target)
+        raise RuntimeError('FFmpeg не смог прочитать аудиодорожку.')
+    try:
+        info = sf.info(target)
+    except Exception:
+        target.unlink(missing_ok=True)
+        raise
     if info.frames == 0 or info.samplerate != 16000 or info.channels != 1:
         target.unlink(missing_ok=True)
         raise ValueError('Некорректная или пустая аудиодорожка.')

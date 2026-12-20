@@ -5,9 +5,10 @@ import sqlite3
 
 import streamlit as st
 from config import AI_STORAGE, project_path
+from src.observability import error_type, observe, observe_retrieval, start_metrics_server
 
 from src.rag.answers import AnswerGenerator, LlamaServer
-from src.rag.deepseek import DeepSeek, DeepSeekBackend, MODEL
+from src.rag.deepseek import DeepSeek, DeepSeekBackend, DeepSeekError, MODEL
 from src.rag.documents import MAX_FILE, load_document
 from src.rag.external_budget import Ledger, Policy
 from src.rag.search import BM25, ChunkConfig, Dense, Hybrid, SearchFilter, split_document
@@ -68,13 +69,15 @@ def display_source(chunk, source_id=None):
 
 
 def app():
+    start_metrics_server()
     st.set_page_config(page_title="Поиск по документам")
     st.title("Поиск по документам")
     try:
-        store = Store(project_path(os.environ.get("RKMMP_RAG_DB") or AI_STORAGE / "rag" / "index.sqlite"))
-        docs = store.documents()
+        with observe("store"):
+            store = Store(project_path(os.environ.get("RKMMP_RAG_DB") or AI_STORAGE / "rag" / "index.sqlite"))
+            docs = store.documents()
     except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
-        st.error(f"Хранилище недоступно: {error}")
+        st.error(f"Хранилище недоступно ({error_type(error)}).")
         return
     by_id = {doc.id: doc for doc in docs}
     with st.expander(f"Документы ({len(docs)})"):
@@ -93,21 +96,23 @@ def app():
             delete = st.form_submit_button("Удалить выбранный документ", disabled=not docs)
         try:
             if put and upload is not None:
-                document = load_document(upload.name, upload.getvalue(), target)
-                _, outcome = store.put(document, replace_version=by_id[target].version if target else None)
+                with observe("import"):
+                    document = load_document(upload.name, upload.getvalue(), target)
+                    _, outcome = store.put(document, replace_version=by_id[target].version if target else None)
                 st.session_state["notice"] = {"added": "Документ добавлен", "updated": "Документ обновлён",
                                               "duplicate": "Этот файл уже индексирован"}[outcome]
                 st.rerun()
             if put and upload is None:
                 st.info("Выберите файл для индексации.")
             if delete and target is not None:
-                store.delete(target, by_id[target].version)
-                st.session_state["notice"] = "Документ удалён"
+                with observe("delete"):
+                    removed = store.delete(target, by_id[target].version)
+                st.session_state["notice"] = "Документ удалён" if removed else "Документ изменён другим запросом."
                 st.rerun()
             if delete and target is None:
                 st.info("Выберите документ для удаления.")
         except (ValueError, OSError, sqlite3.Error) as error:
-            st.error(str(error))
+            st.error(f"Операция с документом не выполнена ({error_type(error)}).")
 
     if notice := st.session_state.pop("notice", None):
         st.success(notice)
@@ -149,39 +154,47 @@ def app():
             st.info("Введите вопрос.")
         else:
             try:
-                chunks, lexical = cached_lexical(docs)
-                filters = SearchFilter(*search_scope)
-                active_filter = any(value is not None for value in search_scope)
-                indices = list(filters.indices(docs, chunks)) if active_filter else None
-                selected = [chunks[i] for i in indices] if active_filter else chunks
-                if active_filter:
-                    lexical = BM25(selected)
-                index = lexical
-                if method != "BM25":
-                    from src.rag.embeddings import REVISION
-                    provider = cached_e5(str(project_path(e5_path)), os.environ.get("RKMMP_RAG_E5_DEVICE", "cpu"), REVISION)
-                    dense = store.dense_index(docs, chunks, provider, rebuild=rebuild)
+                with observe_retrieval(method.lower()) as retrieval:
+                    chunks, lexical = cached_lexical(docs)
+                    filters = SearchFilter(*search_scope)
+                    active_filter = any(value is not None for value in search_scope)
+                    indices = list(filters.indices(docs, chunks)) if active_filter else None
+                    selected = [chunks[i] for i in indices] if active_filter else chunks
                     if active_filter:
-                        dense = Dense(selected, provider, dense.matrix[indices])
-                    index = dense if method == "Dense" else Hybrid(lexical, dense)
-                hits = index.search(query, top_k)
+                        lexical = BM25(selected)
+                    index = lexical
+                    if method != "BM25":
+                        from src.rag.embeddings import REVISION
+                        provider = cached_e5(str(project_path(e5_path)), os.environ.get("RKMMP_RAG_E5_DEVICE", "cpu"), REVISION)
+                        dense = store.dense_index(docs, chunks, provider, rebuild=rebuild)
+                        if active_filter:
+                            dense = Dense(selected, provider, dense.matrix[indices])
+                        index = dense if method == "Dense" else Hybrid(lexical, dense)
+                    hits = index.search(query, top_k)
+                    retrieval.results(len(hits))
                 answer = context = generation_error = None
                 if ask and hits:
-                    try:
-                        if not consent:
-                            raise ValueError("Подтвердите передачу выбранных фрагментов в DeepSeek")
-                        if provider_name == "deepseek":
-                            generator = deepseek_generator()
-                        elif provider_name == "local":
-                            generator = cached_generator(int(generator_port))
-                        else:
-                            raise ValueError("Неизвестный провайдер генерации")
-                        answer, context = generator.generate(query, hits)
-                    except (ImportError, ValueError, OSError, RuntimeError, sqlite3.Error) as error:
-                        generation_error = str(error)
+                    if not consent:
+                        generation_error = "Подтвердите передачу выбранных фрагментов в DeepSeek."
+                    else:
+                        try:
+                            with observe("generation", backend=provider_name) as generation:
+                                if provider_name == "deepseek":
+                                    generator = deepseek_generator()
+                                elif provider_name == "local":
+                                    generator = cached_generator(int(generator_port))
+                                else:
+                                    raise ValueError("Неизвестный провайдер генерации")
+                                answer, context = generator.generate(query, hits)
+                                generation.answer(answer.status)
+                        except (ImportError, ValueError, OSError, RuntimeError, sqlite3.Error) as error:
+                            if isinstance(error, DeepSeekError) and error.code in {"missing_key", "bad_key"}:
+                                generation_error = "Проверьте настройку DEEPSEEK_API_KEY."
+                            else:
+                                generation_error = f"Проверьте параметры генерации ({error_type(error)})."
                 st.session_state["search_result"] = (snapshot, search_scope, hits, answer, context, generation_error)
             except (ImportError, ValueError, OSError, RuntimeError, sqlite3.Error) as error:
-                st.error(f"Поиск не выполнен: {error}")
+                st.error(f"Поиск не выполнен ({error_type(error)}).")
     result = st.session_state.get("search_result")
     if result and result[:2] == (snapshot, search_scope):
         _, _, hits, answer, context, generation_error = result

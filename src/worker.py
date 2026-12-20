@@ -16,17 +16,18 @@ def main():
         result = transcribe(audio, settings, device)
     else:
         raise ValueError('Неизвестный ML этап.')
-    Path(result_path).write_text(json.dumps(result, ensure_ascii=False, allow_nan=False), encoding='utf-8')
+    target = Path(result_path)
+    staged = target.with_suffix(".pending")
+    try:
+        staged.write_text(json.dumps(result, ensure_ascii=False, allow_nan=False), encoding='utf-8')
+        staged.replace(target)
+    finally:
+        staged.unlink(missing_ok=True)
 
 
 if __name__ == '__main__':
     try:
         main()
-    except Exception as exc:
-        import os
-        message = f'{type(exc).__name__}: {exc}'
-        token = os.getenv('HF_TOKEN')
-        if token:
-            message = message.replace(token, '[скрыто]')
-        print(message, file=sys.stderr)
+    except Exception:
+        print("Speech worker failed", file=sys.stderr)
         sys.exit(1)

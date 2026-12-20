@@ -13,6 +13,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
 from src.rag.answers import NoRedirect
+from src.observability import error_type, llm_attempt
 
 URL = "https://api.deepseek.com/chat/completions"
 MODEL = "deepseek-flash"
@@ -125,6 +126,7 @@ class DeepSeek:
             request = Request(URL, data=body, headers={"Content-Type": "application/json; charset=utf-8",
                               "Accept": "application/json", "Authorization": "Bearer " + key})
             usage = None
+            failure = "internal"
             try:
                 with self.opener.open(request, timeout=self.timeout) as response:
                     raw = response.read(256_001)
@@ -150,11 +152,13 @@ class DeepSeek:
                 if usage[1] > max_tokens:
                     raise DeepSeekError("usage_limit", "Usage выхода превысил лимит")
                 checked = validator(content)
+                failure = None
             except HTTPError as error:
                 with error:
                     status = error.code
                     delay = retry_after(error.headers.get("Retry-After") if error.headers else None)
                 rejected = status in STOP_MESSAGES or 300 <= status <= 399
+                failure = "rate_limit" if status == 429 else "rejected" if rejected else "provider"
                 self.ledger.finish(attempt, "error" if rejected else "unknown", f"http_{status}")
                 if status == 429 and index == 0 and delay <= 20:
                     sleep(max(delay, 1) + uniform(0, 0.25))
@@ -163,17 +167,22 @@ class DeepSeek:
                     status, f"DeepSeek вернул HTTP {status}. Проверьте журнал попыток.")) from None
             except (OSError, URLError, HTTPException) as error:
                 code = "timeout" if isinstance(getattr(error, "reason", error), TimeoutError) else "connection"
+                failure = code if code == "timeout" else "network"
                 self.ledger.finish(attempt, "unknown", code)
                 raise DeepSeekError(code, "Ответ DeepSeek потерян или недоступен. Списание неизвестно.") from None
             except DeepSeekError as error:
+                failure = error_type(error)
                 self.ledger.finish(attempt, "error" if usage else "unknown", error.code, usage=usage)
                 raise error from None
             except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+                failure = "invalid_response"
                 self.ledger.finish(attempt, "error" if usage else "unknown", "invalid_json", usage=usage)
                 if usage and index == 0:
                     repair = True
                     continue
                 raise DeepSeekError("invalid_json", "DeepSeek вернул повреждённый или несогласованный JSON") from None
+            finally:
+                llm_attempt("deepseek", failure, usage)
             result = dict(content=content, input_tokens=usage[0], output_tokens=usage[1], finish_reason="stop")
             self.ledger.finish(attempt, "succeeded", "stop", usage=usage, result=result)
             return checked, result
