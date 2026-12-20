@@ -1,0 +1,6 @@
+[auth]
+redirect_uri = ""
+cookie_secret = ""
+client_id = ""
+client_secret = ""
+server_metadata_url = ""

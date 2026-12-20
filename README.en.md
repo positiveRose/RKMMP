@@ -80,13 +80,16 @@ Before processing audio, accept the [Community-1](https://huggingface.co/pyannot
 | `RKMMP_STORAGE`, `RKMMP_INPUTS`, `RKMMP_OUTPUTS` | Storage, uploads and exports. Defaults are `data/`, `inputs/` and `outputs/` |
 | `HF_TOKEN`, `HF_HOME`, `TORCH_HOME` | Model access and caches. Caches default to the `cache/` subdirectory of storage |
 | `FFMPEG_PATH` | Path to an FFmpeg executable |
-| `RKMMP_RAG_DB` | SQLite index, default `<RKMMP_STORAGE>/rag/index.sqlite` |
+| `RKMMP_AUTH_MODE`, `RKMMP_AUTH_ROOT`, `RKMMP_OIDC_ISSUER` | Access mode, private absolute root and OIDC issuer. See the [access guide](docs/access.md) |
+| `RKMMP_RAG_DB` | Shared database path for local tools. The web applications use owner-scoped databases |
 | `RKMMP_RAG_E5`, `RKMMP_RAG_E5_DEVICE`, `RKMMP_E5_PYTHON` | E5 snapshot, device (CPU by default) and separate interpreter for evaluation |
 | `RKMMP_RAG_PROVIDER`, `RKMMP_RAG_LLM_PORT` | `local` by default, or `deepseek`. The local server listens on `127.0.0.1`, default port `8080` |
 | `RKMMP_RAG_MODEL`, `DEEPSEEK_API_KEY`, `RKMMP_DEEPSEEK_POLICY`, `RKMMP_DEEPSEEK_LEDGER` | DeepSeek Flash, local API key, JSON budget policy and SQLite ledger. See the [generation configuration](docs/architecture.md#генерация) |
 | `RKMMP_STUDY_ARCHIVE`, `RKMMP_STUDY_CORPUS`, `RKMMP_CORPUS_TRANSFER_APPROVED` | Research archive and corpus paths and a corpus transfer approval flag for research commands |
 
 ## Run the applications
+
+The web applications require OIDC by default. Follow the [access guide](docs/access.md) for deployment or set `RKMMP_AUTH_MODE=demo` on loopback to view built-in synthetic examples. Use a test account and a separate storage root for the upload and generation walkthroughs.
 
 **Audio or video.** Upload a recording, choose a device and start processing. Use the results tab to review and export the transcript. The CLI takes the path to your own recording and writes three formats to the results directory.
 

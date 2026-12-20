@@ -1,0 +1,147 @@
+"""Owner-scoped web application storage. CLI and research entry points use their own paths."""
+import json
+from pathlib import Path
+from uuid import uuid4
+
+from src.access import Denied, forbid, private_path, private_sqlite
+from src.audio_processor import SUPPORTED
+from src.document_export import export_documents
+from src.models import Dialogue
+from src.observability import observe_retrieval
+from src.pipeline import process_recording
+from src.rag.documents import load_document, safe_name
+from src.rag.search import BM25, ChunkConfig, Dense, Hybrid, SearchFilter, split_document
+from src.rag.store import Store
+
+CONFIG = ChunkConfig("C1", 64, 12)
+FORMATS = {"txt": "text/plain", "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+           "json": "application/json"}
+MAX_SESSION_EXPORT = 24 * 1024**2
+
+
+class RagWorkspace:
+    def __init__(self, access):
+        self.access = access
+        self.store = Store(access.directory() / "rag.sqlite", guard=private_sqlite)
+
+    def documents(self):
+        self.access.principal()
+        return self.store.documents()
+
+    def versions(self, document_id):
+        self.access.principal()
+        return self.store.versions(document_id)
+
+    def put(self, name, raw, target=None, version=None):
+        self.access.principal()
+        if target is not None and (not version or (target, version) not in self.snapshot()):
+            forbid()
+        return self.store.put(load_document(name, raw, target), replace_version=version)
+
+    def delete(self, target, version):
+        self.access.principal()
+        return self.store.delete(target, version)
+
+    def snapshot(self):
+        self.access.principal()
+        return self.store.current_snapshot()
+
+    def verify(self, snapshot):
+        if self.snapshot() != snapshot:
+            forbid()
+
+    def search(self, query, method, k, filters: SearchFilter, provider=None, rebuild=False):
+        docs = self.documents()
+        snapshot = self.store.snapshot(docs)
+        with observe_retrieval(method.lower()) as retrieval:
+            chunks = [chunk for doc in docs for chunk in split_document(doc, CONFIG)]
+            indices = list(filters.indices(docs, chunks))
+            selected = [chunks[i] for i in indices]
+            lexical = BM25(selected)
+            if method == "BM25":
+                index = lexical
+            else:
+                if method not in {"Dense", "Hybrid"} or provider is None:
+                    raise ValueError("Invalid search configuration")
+                all_vectors = self.store.dense_index(docs, chunks, provider, rebuild=rebuild)
+                dense = Dense(selected, provider, all_vectors.matrix[indices])
+                index = dense if method == "Dense" else Hybrid(lexical, dense)
+            hits = index.search(query, k)
+            self.access.principal()
+            retrieval.results(len(hits))
+        return snapshot, hits
+
+
+class AudioWorkspace:
+    def __init__(self, access):
+        self.access = access
+
+    def _folder(self, name):
+        return private_path(self.access.directory() / name)
+
+    def record(self, name, payload, settings, progress=None):
+        suffix = Path(safe_name(name)).suffix.lower()
+        if suffix not in SUPPORTED:
+            raise ValueError("Unsupported recording format")
+        home = self._folder("inputs") / uuid4().hex
+        home.mkdir(parents=True, mode=0o700, exist_ok=False)
+        source = home / ("source" + suffix)
+        pending = home / "upload.pending"
+        try:
+            with pending.open("xb") as handle:
+                handle.write(payload)
+            pending.rename(source)
+        finally:
+            pending.unlink(missing_ok=True)
+        outputs = self._folder("results")
+        work = self._folder("work")
+        work.mkdir(parents=True, mode=0o700, exist_ok=True)
+        _, paths = process_recording(source, settings, progress, source_name=safe_name(name),
+                                     output_dir=outputs, temporary_dir=work)
+        return self._reference(paths)
+
+    def _reference(self, paths):
+        folder = Path(paths["json"]).parent
+        if folder.parent != self._folder("results"):
+            forbid()
+        return folder.name
+
+    def _file(self, reference, extension):
+        if (type(reference) is not str or reference in {"", ".", ".."}
+                or reference[-1:] in {" ", "."} or any(x in reference for x in ("/", "\\", ":"))
+                or extension not in FORMATS):
+            forbid()
+        target = private_path(self._folder("results") / reference / ("transcript." + extension))
+        if not target.is_file() or target.stat().st_size > MAX_SESSION_EXPORT:
+            forbid()
+        return target
+
+    def completed(self):
+        outputs = self._folder("results")
+        if not outputs.exists():
+            return ()
+        completed = []
+        for candidate in outputs.iterdir():
+            if candidate.name.startswith("."):
+                continue
+            try:
+                file = private_path(candidate / "transcript.json")
+                if file.is_file() and file.stat().st_size <= MAX_SESSION_EXPORT:
+                    completed.append(candidate.name)
+            except (Denied, FileNotFoundError):
+                continue
+        return tuple(sorted(completed, reverse=True))
+
+    def result(self, reference):
+        return Dialogue.from_dict(json.loads(self.read(reference, "json").decode("utf-8")))
+
+    def save(self, reference, dialogue):
+        self._file(reference, "json")
+        return self._reference(export_documents(dialogue, self._folder("results")))
+
+    def read(self, reference, extension):
+        with self._file(reference, extension).open("rb") as handle:
+            payload = handle.read(MAX_SESSION_EXPORT + 1)
+        if len(payload) > MAX_SESSION_EXPORT:
+            forbid()
+        return payload

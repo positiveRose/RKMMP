@@ -34,6 +34,11 @@ _RATIO = (.025, .05, .1, .25, .5, 1, 2, 4)
 _DEFINITIONS = {
     # public name: type, label names, description, histogram buckets
     "log_events_dropped_total": ("counter", (), "Log events dropped when the local queue is full", ()),
+    "authentication_attempts_total": ("counter", (), "Explicit OIDC login requests", ()),
+    "authentication_failures_total": ("counter", ("error_type",), "Observed sign-in failures", ()),
+    "authorization_denied_total": ("counter", ("error_type",), "Denied server-side access checks", ()),
+    "session_expirations_total": ("counter", (), "Observed expired sessions", ()),
+    "account_state_changes_total": ("counter", ("action",), "Committed local account changes", ()),
     "operations_total": ("counter", ("operation", "status"), "Completed operation scopes", ()),
     "operation_duration_seconds": ("histogram", ("operation", "status"), "Operation wall time", _DURATION),
     "operations_in_progress": ("gauge", ("operation",), "Active scopes in this process", ()),
@@ -418,3 +423,30 @@ def start_metrics_server():
         except (ValueError, OSError):
             return None
         return _server.server_address
+
+
+_SECURITY_REASONS = frozenset(("anonymous", "bootstrap", "configuration", "disabled", "expired",
+                               "forbidden", "invalid_identity", "last_admin", "provider", "role",
+                               "storage", "unknown"))
+
+
+def security_event(event, category=None):
+    if not enabled():
+        return
+    if event == "denied" and category in _SECURITY_REASONS:
+        name, labels = "authorization_denied_total", (category,)
+    elif event == "authentication_failure" and category in _SECURITY_REASONS:
+        name, labels = "authentication_failures_total", (category,)
+    elif event == "account" and category in {"bootstrap", "create", "update"}:
+        name, labels = "account_state_changes_total", (category,)
+    elif event == "login":
+        name, labels = "authentication_attempts_total", ()
+    elif event == "expiration":
+        name, labels = "session_expirations_total", ()
+    else:
+        return
+    try:
+        with _registry.lock:
+            _registry.add(name, labels)
+    except Exception:
+        pass

@@ -607,17 +607,16 @@ def test_experiment_resume_after_checkpoint_loss(tmp_path, monkeypatch):
     assert result["G1-B"]["completed"] == 1
 
 
-def test_streamlit_requires_consent_and_no_rerun_payment(tmp_path, monkeypatch):
+def test_streamlit_requires_consent_and_no_rerun_payment(tmp_path, monkeypatch, ui_rag_db):
     from streamlit.testing.v1 import AppTest
     from src.rag.store import Store
     from src.rag.documents import assemble
 
-    store = Store(tmp_path / "ui.sqlite")
+    store = Store(ui_rag_db)
     store.put(assemble("Акт", b"sample", [("Алёна Ёлкина оформила акт № 37", {"id": "1"})]))
     policy_path = tmp_path / "policy.json"
     policy_path.write_text('{"max_attempts":2,"max_usd":"1","input_usd_per_million":"1","output_usd_per_million":"2"}')
     monkeypatch.setenv("RKMMP_RAG_PROVIDER", "deepseek")
-    monkeypatch.setenv("RKMMP_RAG_DB", str(tmp_path / "ui.sqlite"))
     monkeypatch.setenv("RKMMP_DEEPSEEK_POLICY", str(policy_path))
     monkeypatch.setenv("RKMMP_DEEPSEEK_LEDGER", str(tmp_path / "ui-ledger.sqlite"))
     monkeypatch.delenv("RKMMP_RAG_E5", raising=False)

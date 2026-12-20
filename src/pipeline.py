@@ -57,21 +57,22 @@ def run_stage(stage, audio, settings, work, warnings):
     raise WorkerFailure('\n'.join(errors) + '\nПроверьте доступность локальных моделей и устройства.') from None
 
 
-def process_recording(source: Path, settings: Settings, progress=None, source_name=None):
+def process_recording(source: Path, settings: Settings, progress=None, source_name=None, *, output_dir=None, temporary_dir=None):
     with observe("audio") as measurement:
-        return _process_recording(source, settings, progress, source_name, measurement)
+        return _process_recording(source, settings, progress, source_name, measurement,
+                                  output_dir or OUTPUTS, temporary_dir)
 
 
-def _process_recording(source, settings, progress, source_name, measurement):
+def _process_recording(source, settings, progress, source_name, measurement, output_dir, temporary_dir):
     progress = progress or (lambda value, message: None)
     warnings = []
-    archive = OUTPUTS / ('processing_' + datetime.now().strftime('%Y%m%d_%H%M%S_') + uuid.uuid4().hex)
+    archive = output_dir / ('processing_' + datetime.now().strftime('%Y%m%d_%H%M%S_') + uuid.uuid4().hex)
     archive.mkdir(parents=True, exist_ok=False)
     (archive / 'source.json').write_text(json.dumps({'source': str(Path(source).resolve()),
         'source_name': source_name or Path(source).name, 'settings': settings.to_dict()},
         ensure_ascii=False, allow_nan=False, indent=2), encoding='utf-8')
     # Stages run sequentially in separate processes. A process exits before the next model loads.
-    with tempfile.TemporaryDirectory(prefix='rkmm_stage1_') as temporary:
+    with tempfile.TemporaryDirectory(prefix='rkmm_stage1_', dir=temporary_dir) as temporary:
         work = Path(temporary)
         progress(5, 'Проверка и преобразование аудиодорожки')
         with observe('audio', stage='prepare', device='cpu'):
@@ -96,7 +97,7 @@ def _process_recording(source, settings, progress, source_name, measurement):
             {'settings': settings.to_dict(), 'diarization_device': diar['device'],
              'transcription_device': transcription['device'], 'compute_type': transcription['compute_type'],
              'warnings': warnings, 'manual_edits': False,
-             'processing_artifacts': str(archive), **details})
+             'processing_artifacts': archive.name if temporary_dir else str(archive), **details})
         dialogue.metadata['versions'] = {}
         for name in ('pyannote.audio', 'torch', 'torchaudio', 'faster-whisper', 'ctranslate2', 'av'):
             try:
@@ -105,6 +106,6 @@ def _process_recording(source, settings, progress, source_name, measurement):
                 dialogue.metadata['versions'][name] = None
         progress(95, 'Создание DOCX, TXT и JSON')
         with observe('audio', stage='export', device='cpu'):
-            paths = export_documents(dialogue, OUTPUTS)
+            paths = export_documents(dialogue, output_dir)
         progress(100, 'Обработка завершена')
         return dialogue, paths

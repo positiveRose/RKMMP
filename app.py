@@ -1,18 +1,26 @@
 r"""Run: .venv\Scripts\python.exe -m streamlit run app.py"""
-from pathlib import Path
+from base64 import b64encode
 import uuid
 import streamlit as st
-from config import ROOT, Settings, INPUTS, OUTPUTS
+from config import Settings
 from src.audio_processor import SUPPORTED
-from src.document_export import export_documents, timestamp
+from src.document_export import timestamp
 from src.models import Dialogue
-from src.pipeline import process_recording
+from src.streamlit_auth import require_access
+from src.workspaces import AudioWorkspace, FORMATS
 from src.observability import error_type, observe, start_metrics_server
 
 start_metrics_server()
 st.set_page_config(page_title='РКММП — анализ диалогов', layout='wide')
 st.title('Распознавание речевых диалогов')
 st.caption('Базовая версия · локальная обработка · русский язык')
+def demo():
+    st.info("Демонстрация · синтетический пример · загрузки отключены")
+    st.text("00:00–00:04  Говорящий 1: Подготовим демонстрационный стенд.")
+    st.text("00:04–00:08  Говорящий 2: Проверим изоляцию локальных результатов.")
+
+
+workspace = AudioWorkspace(require_access(demo))
 processing, results = st.tabs(['Обработка', 'Результаты'])
 
 with processing:
@@ -28,35 +36,34 @@ with processing:
     if st.button('Начать обработку', disabled=uploaded is None, type='primary'):
         try:
             with observe("audio_upload"):
-                folder = INPUTS / uuid.uuid4().hex
-                folder.mkdir(parents=True, exist_ok=False)
-                name = Path(uploaded.name.replace('\\', '/')).name
-                if not name or name in {'.', '..'}:
-                    raise ValueError("Некорректное имя входного файла")
-                source = folder / name
-                staged = folder / ('upload-' + uuid.uuid4().hex + '.pending')
-                try:
-                    with staged.open('xb') as handle:
-                        handle.write(uploaded.getbuffer())
-                    staged.rename(source)
-                finally:
-                    staged.unlink(missing_ok=True)
-            bar = st.progress(0, text='Подготовка')
-            dialogue, paths = process_recording(source, Settings(model=model, num_speakers=count or None,
-                device=device, beam_size=beam, vad_filter=vad, condition_on_previous_text=context),
-                lambda value, text: bar.progress(value, text=text), source_name=name)
-            st.session_state['dialogue'] = dialogue.to_dict()
-            st.session_state['paths'] = {k: str(v) for k, v in paths.items()}
+                bar = st.progress(0, text='Подготовка')
+                reference = workspace.record(uploaded.name, uploaded.getbuffer(),
+                    Settings(model=model, num_speakers=count or None, device=device, beam_size=beam,
+                             vad_filter=vad, condition_on_previous_text=context),
+                    lambda value, text: bar.progress(value, text=text))
+            st.session_state['reference'] = reference
             st.session_state['revision'] = uuid.uuid4().hex
             st.success('Готово. Откройте раздел «Результаты».')
         except Exception as exc:
             st.error(f"Не удалось завершить операцию ({error_type(exc)}).")
 
 with results:
-    if 'dialogue' not in st.session_state:
+    current = st.session_state.get("reference")
+    try:
+        available = workspace.completed()
+        if available:
+            with st.form("previous_record"):
+                selected = st.selectbox("Сохранённые результаты", available)
+                if st.form_submit_button("Открыть"):
+                    st.session_state["reference"] = current = selected
+                    st.session_state["revision"] = uuid.uuid4().hex
+        data = workspace.result(current).to_dict() if current else None
+    except (OSError, ValueError):
+        st.error("Результат недоступен.")
+        data = None
+    if data is None:
         st.write('Здесь появится расшифровка обработанной записи.')
     else:
-        data = st.session_state['dialogue']
         st.subheader(data['source'])
         st.write(f"Длительность: {timestamp(data['duration'])}. Говорящих: {len(data['speakers'])}.")
         for warning in data['metadata'].get('warnings', []):
@@ -108,9 +115,8 @@ with results:
                             original.update(speaker=row['speaker'], text=row['text'], words=[])
                     updated['metadata']['manual_edits'] = True
                     with observe("manual_export"):
-                        paths = export_documents(Dialogue.from_dict(updated), OUTPUTS)
-                    st.session_state['dialogue'] = updated
-                    st.session_state['paths'] = {k: str(v) for k, v in paths.items()}
+                        reference = workspace.save(current, Dialogue.from_dict(updated))
+                    st.session_state['reference'] = reference
                     st.session_state['revision'] = uuid.uuid4().hex
                     st.session_state['manual_export_saved'] = True
                     st.rerun()
@@ -120,14 +126,16 @@ with results:
             st.info('Речь не распознана.')
         with st.expander('Перекрытия речи'):
             st.json(data['overlaps'])
-        for ext, path in st.session_state.get('paths', {}).items():
-            target = Path(path)
-            try:
-                with observe("download"):
-                    payload = target.read_bytes()
-            except OSError:
-                st.warning("Экспорт временно недоступен. Сохраните новую версию или обратитесь к оператору.")
-                continue
-            st.download_button(f'Скачать {ext.upper()}', payload, file_name=target.name,
-                mime={'docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-                      'txt': 'text/plain', 'json': 'application/json'}[ext])
+        for ext, mime in FORMATS.items():
+            if st.button(f'Подготовить {ext.upper()}', key=f'prepare_{ext}'):
+                try:
+                    with observe("download"):
+                        payload = b64encode(workspace.read(current, ext)).decode("ascii")
+                    # Inline bytes go only to this authenticated WebSocket session. Streamlit's
+                    # shared media endpoint is not used for protected files.
+                    st.components.v1.html(
+                        f'<a download="transcript.{ext}" href="data:{mime};base64,{payload}">'
+                        f'Скачать {ext.upper()}</a>', height=38,
+                    )
+                except OSError:
+                    st.warning("Экспорт временно недоступен.")

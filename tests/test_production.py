@@ -317,18 +317,21 @@ def test_open_current_store_for_reading_while_writer_holds_reservation(tmp_path,
         assert Store(store.path).documents() == (doc,)
 
 
-def test_user_sessions_currently_share_the_document_catalog(tmp_path, monkeypatch):
+def test_user_sessions_have_separate_document_catalogues(ui_auth, monkeypatch):
     from streamlit.testing.v1 import AppTest
-    path = tmp_path / "shared.sqlite"
-    monkeypatch.setenv("RKMMP_RAG_DB", str(path))
+    from src.access import Access
+    from src.workspaces import RagWorkspace
+
+    registry, identity, current = ui_auth
     monkeypatch.delenv("RKMMP_RAG_E5", raising=False)
-    store = Store(path)
-    store.put(load_document("synthetic-owner-one.txt", b"synthetic visible data"))
+    RagWorkspace(Access(registry, identity("alpha"))).put("alpha.txt", b"alpha marker")
+    RagWorkspace(Access(registry, identity("beta"))).put("beta.txt", b"beta marker")
     entry = Path(__file__).resolve().parents[1] / "rag_app.py"
-    def application(_):
-        view = AppTest.from_file(entry).run()
-        assert not view.exception
-        return [item.value for item in view.text]
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(application, range(2)))
-    assert all(any("synthetic-owner-one.txt" in item for item in catalog) for catalog in results)
+    first = AppTest.from_file(entry).run()
+    current["identity"] = identity("beta")
+    second = AppTest.from_file(entry).run()
+    assert not first.exception and not second.exception
+    assert any("alpha.txt" in item.value for item in first.text)
+    assert not any("beta.txt" in item.value for item in first.text)
+    assert any("beta.txt" in item.value for item in second.text)
+    assert not any("alpha.txt" in item.value for item in second.text)
