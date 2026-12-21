@@ -360,6 +360,38 @@
           }
         }
       ]
+    },
+    {
+      "id": 12,
+      "title": "Jobs blocked by owner revocation",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "rkmmp-prom"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 40,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "No samples"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "increase(rkmmp_queue_events_total{status=\"owner_revoked\"}[15m])",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "rkmmp-prom"
+          }
+        }
+      ]
     }
   ]
 }

@@ -36,7 +36,8 @@ def check_prometheus(runtime,state,port):
     until=monotonic()+70
     while monotonic()<until:
         up=current('up{job=~"rkmmp_audio|rkmmp_rag|rkmmp_worker"}',port)
-        if up and all(float(entry["value"][1])==1 for entry in up):
+        if ({entry["metric"].get("job") for entry in up} == {"rkmmp_audio", "rkmmp_rag", "rkmmp_worker"}
+                and all(float(entry["value"][1]) == 1 for entry in up)):
             if not worker or not active(worker):
                 return {"up":len(up),"queue_metric_verified":False}
             payload=request(worker["port"],"/metrics").decode("utf-8")
@@ -56,14 +57,23 @@ def check_grafana(runtime,port):
     if source.get("type")!="prometheus" or not source.get("url","").startswith("http://127.0.0.1:"):
         raise ValueError("Provisioned datasource mismatch")
     files=list((ROOT/"deploy/grafana/dashboards").glob("*.json"))
+    evaluated = with_samples = 0
     for file in files:
         local=json.loads(file.read_text(encoding="utf-8"))
         remote=json.loads(request(port,"/api/dashboards/uid/"+local["uid"],auth))
         if remote["dashboard"]["title"]!=local["title"] or len(remote["dashboard"]["panels"])!=len(local["panels"]):
             raise ValueError("Provisioned dashboard mismatch")
-    proxy=json.loads(request(port,"/api/datasources/proxy/uid/rkmmp-prom/api/v1/query?query=up",auth))
-    assert proxy["status"]=="success" and proxy["data"]["result"], "No datasource data"
-    return {"datasource":True,"dashboards":len(files),"proxy_query":True}
+        for panel in local["panels"]:
+            for target in panel.get("targets", []):
+                query = urlencode({"query": target["expr"]})
+                proxy = json.loads(request(port, "/api/datasources/proxy/uid/rkmmp-prom/api/v1/query?" + query,
+                                           auth))
+                if proxy["status"] != "success":
+                    raise RuntimeError("Grafana panel query failed")
+                evaluated += 1
+                with_samples += bool(proxy["data"]["result"])
+    return {"datasource": True, "dashboards": len(files), "panel_queries": evaluated,
+            "queries_with_samples": with_samples}
 
 
 def main():
@@ -86,7 +96,7 @@ def main():
                        capture_output=True,check=True,timeout=45)
         result={"alert_rule_test":True,"prometheus":check_prometheus(runtime,state,prom["port"]),
                 "grafana":check_grafana(runtime,grafana["port"])}
-    except (OSError,ValueError,RuntimeError,KeyError,subprocess.SubprocessError) as error:
+    except (OSError,ValueError,RuntimeError,KeyError,TypeError,subprocess.SubprocessError) as error:
         parser.exit(1,f"Monitoring verification incomplete ({type(error).__name__}). Check local state and logs.\n")
     print(json.dumps(result))
 

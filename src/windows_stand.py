@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 from time import monotonic, sleep
@@ -40,12 +41,15 @@ def fingerprint(pid):
     api.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     api.OpenProcess.restype = wintypes.HANDLE
     api.CloseHandle.argtypes = [wintypes.HANDLE]
+    api.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
     times = [wintypes.FILETIME() for _ in range(4)]
     api.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
-    handle = api.OpenProcess(0x1000, False, pid)
+    handle = api.OpenProcess(0x101000, False, pid)
     if not handle:
         return None
     try:
+        if api.WaitForSingleObject(handle, 0) != 258:
+            return None
         if api.GetProcessTimes(handle, *(ctypes.byref(item) for item in times)):
             return str((times[0].dwHighDateTime << 32) + times[0].dwLowDateTime)
         return None
@@ -96,6 +100,69 @@ def local_disk(runtime):
         raise RuntimeError("Runtime disk reserve is below 2 GiB")
 
 
+def model_presence():
+    from config import AI_STORAGE
+
+    cache = Path(os.environ.get("HF_HOME") or AI_STORAGE / "cache" / "huggingface")
+    def cached(slug, filename):
+        snapshots=cache/"hub"/slug/"snapshots"
+        return snapshots.is_dir() and any((entry/filename).is_file()
+                                          for entry in snapshots.iterdir() if entry.is_dir())
+    return {"whisper_small_cache":cached("models--Systran--faster-whisper-small","model.bin"),
+            "community_1_cache":cached("models--pyannote--speaker-diarization-community-1","config.yaml")}
+
+
+def contain_native_processes():
+    """Keep the Windows process tree owned through the supervisor lifetime."""
+    if os.name != "nt":
+        return None
+
+    from ctypes import wintypes
+
+    class BasicLimits(ctypes.Structure):
+        _fields_ = [
+            ("process_time", ctypes.c_longlong),
+            ("job_time", ctypes.c_longlong),
+            ("flags", wintypes.DWORD),
+            ("minimum_working_set", ctypes.c_size_t),
+            ("maximum_working_set", ctypes.c_size_t),
+            ("active_process_limit", wintypes.DWORD),
+            ("affinity", ctypes.c_size_t),
+            ("priority", wintypes.DWORD),
+            ("scheduling", wintypes.DWORD),
+        ]
+
+    class ExtendedLimits(ctypes.Structure):
+        _fields_ = [
+            ("basic", BasicLimits),
+            ("io_counters", ctypes.c_ulonglong * 6),
+            ("process_memory", ctypes.c_size_t),
+            ("job_memory", ctypes.c_size_t),
+            ("peak_process_memory", ctypes.c_size_t),
+            ("peak_job_memory", ctypes.c_size_t),
+        ]
+
+    api = ctypes.WinDLL("kernel32", use_last_error=True)
+    api.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    api.CreateJobObjectW.restype = wintypes.HANDLE
+    api.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    api.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    api.GetCurrentProcess.restype = wintypes.HANDLE
+    api.CloseHandle.argtypes = [wintypes.HANDLE]
+    job = api.CreateJobObjectW(None, None)
+    if not job:
+        raise ctypes.WinError(ctypes.get_last_error())
+    limits = ExtendedLimits()
+    limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if not (api.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits))
+            and api.AssignProcessToJobObject(job, api.GetCurrentProcess())):
+        error = ctypes.get_last_error()
+        api.CloseHandle(job)
+        raise ctypes.WinError(error)
+    # This non-inheritable handle belongs to the supervisor and closes on its exit.
+    return job
+
+
 def check_secrets(path, port):
     if path is None:
         raise RuntimeError("Supply the OIDC TOML for each application")
@@ -133,9 +200,9 @@ def prepare_apps(args, runtime, ports):
         AudioQueue(accounts).initialize()
         configs = dict(audio=None, rag=None)
     else:
-        import authlib
-        if not authlib.__version__:
-            raise RuntimeError("Authlib is unavailable")
+        from src.streamlit_auth import oidc_transport_available
+        if not oidc_transport_available():
+            raise RuntimeError("Streamlit OIDC requires Authlib and httpx; install requirements-oidc.txt")
         if args.auth_root is None or not issuer_url(os.getenv("RKMMP_OIDC_ISSUER")):
             raise RuntimeError("Set the private account root and HTTPS OIDC issuer")
         home = private_root(args.auth_root.absolute())
@@ -198,6 +265,11 @@ class Managed:
         output = self.files.enter_context((self.runtime / "logs" / (name + ".log")).open("wb"))
         env = dict(os.environ, TEMP=str(self.runtime / "tmp"), TMP=str(self.runtime / "tmp"),
                    PYTHONDONTWRITEBYTECODE="1")
+        if name in {"prometheus","grafana"}:
+            for key in tuple(env):
+                if (key.startswith(("RKMMP_","GF_")) or
+                        key in {"DEEPSEEK_API_KEY","HF_TOKEN","HUGGING_FACE_HUB_TOKEN"}):
+                    env.pop(key)
         env.update(variables)
         child = subprocess.Popen(command, cwd=cwd or ROOT, env=env, stdin=subprocess.DEVNULL,
                                  stdout=output, stderr=subprocess.STDOUT, creationflags=self.flags)
@@ -244,14 +316,23 @@ def supervise(args, runtime, token):
         managed = Managed(runtime, state, files)
         request = runtime / (token + ".stop")
         try:
+            state["process_containment"] = bool(contain_native_processes())
             local_disk(runtime)
             for name in ("logs", "tmp"):
                 private_path(runtime / name).mkdir(exist_ok=True)
             ports = {name: port + args.offset for name, port in PORTS.items()}
             if not all(1024 <= value <= 65535 for value in ports.values()):
                 raise RuntimeError("Invalid port offset")
+            if args.profile in {"apps","full"} and args.auth_root is not None:
+                protected=private_root(args.auth_root.absolute())
+                if not protected.is_dir():
+                    raise RuntimeError("Initialize the protected account directory and queue first")
+                files.enter_context(process_lock(protected / "native-stand.lock"))
             apps = prepare_apps(args, runtime, ports)
             if apps:
+                state["models"]=model_presence()
+                if not all(state["models"].values()):
+                    state["warnings"].append("Default audio model caches were not confirmed")
                 require_ports({n:p for n,p in ports.items() if n not in {"prometheus","grafana"}})
             for name, command, env, check in apps:
                 if name == "worker":
@@ -263,8 +344,9 @@ def supervise(args, runtime, token):
                         require_ports({name: ports[name]})
                         monitor = monitor_services(args.monitoring_root, runtime, ports, name)
                         managed.launch(*monitor)
-                    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
-                        state["warnings"].append(f"{name}: {type(error).__name__}; see local configuration/log")
+                    except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+                        reason=str(error) if isinstance(error,RuntimeError) else type(error).__name__
+                        state["warnings"].append(f"{name}: {reason}; see local configuration/log")
                         managed.stop([name])
             if not any(child.poll() is None for child in managed.children.values()):
                 raise RuntimeError("No requested component could start")
@@ -274,7 +356,7 @@ def supervise(args, runtime, token):
                 if not any(child.poll() is None for child in managed.children.values()):
                     break
                 sleep(.5)
-        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        except (OSError, ValueError, RuntimeError, ImportError, sqlite3.Error, subprocess.SubprocessError) as error:
             state["phase"], state["error"] = "failed", str(error) if isinstance(error,RuntimeError) else type(error).__name__
         finally:
             managed.stop()
@@ -298,6 +380,8 @@ def main():
     parser.add_argument("--token", default="", help=argparse.SUPPRESS)
     args = parser.parse_args()
     runtime = private_root(args.runtime.absolute())
+    if os.name == "nt" and runtime.drive.upper() != "D:":
+        parser.error("Use D for runtime data")
     runtime.mkdir(parents=True, mode=0o700, exist_ok=True)
     if args.action == "supervise":
         from src.access import ID
@@ -308,7 +392,9 @@ def main():
     state = read_state(runtime)
     if args.action == "status":
         report = {"phase": state.get("phase","stopped"), "supervisor_active": active(state),
-                  "warnings": state.get("warnings",[]), "error":state.get("error"), "services":{}}
+                  "warnings": state.get("warnings",[]), "error":state.get("error"),
+                  "models": state.get("models", {}), "services": {},
+                  "process_containment": state.get("process_containment", False)}
         for name, item in state.get("services",{}).items():
             owned = active(item)
             report["services"][name] = dict(active=owned, ready=bool(owned and reachable(item["port"],item["probe"])))

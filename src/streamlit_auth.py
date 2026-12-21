@@ -1,5 +1,5 @@
 """Streamlit boundary. Only Streamlit's validated OIDC claims can create an identity."""
-from importlib.util import find_spec
+from functools import lru_cache
 import os
 from pathlib import Path
 import sqlite3
@@ -22,10 +22,21 @@ def transport_safe():
             and options("global.minCachedMessageSize") > options("server.maxMessageSize") * 1024**2)
 
 
+@lru_cache(maxsize=1)
+def oidc_transport_available():
+    try:
+        # Import the actual Streamlit transport. Authlib alone can be installed
+        # while its optional Starlette HTTP transport is unavailable.
+        from authlib.integrations.starlette_client import OAuth
+        return callable(OAuth)
+    except ImportError:
+        return False
+
+
 def oidc_configured():
     try:
         auth = st.secrets["auth"]
-        return (find_spec("authlib") is not None
+        return (oidc_transport_available()
                 and all(isinstance(auth[k], str) and auth[k].strip()
                         for k in ("client_id", "client_secret", "cookie_secret"))
                 and len(auth["cookie_secret"].strip()) >= 32

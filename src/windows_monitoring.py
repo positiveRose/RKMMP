@@ -136,6 +136,8 @@ def install(root, name, local_archive=None):
         if target.exists():
             installed(root, name)
             return
+        if shutil.disk_usage(root).free < 4 * 1024**3:
+            raise RuntimeError("Not enough staging space for portable monitoring")
         downloads = private_path(root / "archives")
         downloads.mkdir(exist_ok=True)
         archive = private_path(downloads / url.rsplit("/", 1)[-1])
@@ -144,8 +146,15 @@ def install(root, name, local_archive=None):
             if digest(local_archive) != expected:
                 raise ValueError("Imported archive differs from official checksum")
             if not archive.exists():
-                with local_archive.open("rb") as source, archive.open("xb") as file:
-                    shutil.copyfileobj(source, file)
+                partial = archive.with_name(archive.name + "." + uuid4().hex + ".partial")
+                try:
+                    with local_archive.open("rb") as source, partial.open("xb") as file:
+                        shutil.copyfileobj(source, file)
+                    if digest(partial) != expected:
+                        raise ValueError("Copied archive differs from official checksum")
+                    partial.rename(archive)
+                finally:
+                    partial.unlink(missing_ok=True)
         if not archive.exists():
             partial = archive.with_name(archive.name + "." + uuid4().hex + ".partial")
             try:
@@ -225,8 +234,9 @@ def monitor_services(monitoring, runtime, ports, name):
     private=writable_private_folder(home/"private")
     password=private_path(private/"bootstrap")
     if not password.exists():
-        with password.open("x", encoding="ascii") as file:
-            file.write(secrets.token_urlsafe(36))
+        write_atomic(password, secrets.token_urlsafe(36).encode("ascii"))
+    if len(password.read_bytes().strip()) < 32:
+        raise ValueError("Grafana bootstrap file is incomplete")
     provision=home/"provisioning"
     for folder in ("datasources","dashboards"):
         (provision/folder).mkdir(parents=True,exist_ok=True)

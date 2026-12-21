@@ -215,8 +215,12 @@ class Accounts:
                 forbid("last_admin")
             db.execute("UPDATE users SET role=?,active=? WHERE id=?", (role, active, target))
             if not active and db.execute("SELECT 1 FROM sqlite_master WHERE name='audio_jobs'").fetchone():
-                db.execute("""UPDATE audio_jobs SET cancel_requested=1 WHERE owner=?
-                              AND status IN ('queued','running','retry_wait')""", (target,))
+                count=db.execute("""UPDATE audio_jobs SET cancel_requested=1 WHERE owner=?
+                              AND cancel_requested=0 AND status IN ('queued','running','retry_wait')""",
+                                 (target,)).rowcount
+                if count:
+                    db.execute("""INSERT INTO audio_events VALUES ('owner_revoked',?)
+                                  ON CONFLICT(event) DO UPDATE SET count=count+excluded.count""",(count,))
             self._audit(db, principal.id, target, "update")
         security_event("account", "update")
         return True

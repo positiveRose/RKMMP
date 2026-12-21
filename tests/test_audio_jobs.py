@@ -109,6 +109,10 @@ def test_revoke_after_submit_and_during_attempt_even_if_reenabled(queue):
     q.accounts.update(admin,pk,role="USER",active=True)
     assert q.claim("two") is None
     assert q.get(user,key).status==q.get(user,other).status=="cancelled"
+    from src.health import queue_metrics
+    assert 'rkmmp_queue_events_total{status="owner_revoked"} 2' in queue_metrics(q)
+    q.accounts.update(admin,pk,role="USER",active=False)
+    assert 'rkmmp_queue_events_total{status="owner_revoked"} 2' in queue_metrics(q)
 
 
 def test_stage_restore_checks_content_and_dependency_chain(queue):

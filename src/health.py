@@ -8,7 +8,7 @@ from src.audio_jobs import AudioQueue, JobRejected, QUEUE_BUCKETS
 
 _STATES=("queued","running","retry_wait","completed","failed","cancelled")
 _EVENTS=("enqueued","retry_wait","failed","completed","cancelled","recovered","manual_retry",
-         "rejected_queue_full","rejected_rate_limit","rejected_disk")
+         "rejected_queue_full","rejected_rate_limit","rejected_disk","owner_revoked")
 
 
 def readiness(component, queue=None):

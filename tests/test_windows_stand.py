@@ -1,6 +1,9 @@
 ﻿"""Native lifecycle guards and monitoring artifact provenance."""
-from pathlib import Path
+import builtins
+import os
 import socket
+import subprocess
+import sys
 from zipfile import ZipFile
 
 import pytest
@@ -60,3 +63,42 @@ def test_monitoring_manifest_rejects_bad_archive_before_extraction(tmp_path,monk
     with pytest.raises(ValueError,match="official checksum"):
         monitoring.install(home,"prometheus",fixture)
     assert not (home/"prometheus-fixture").exists()
+
+def test_oidc_readiness_requires_operational_transport(monkeypatch):
+    from src import streamlit_auth
+
+    real_import = builtins.__import__
+
+    def partial_install(name, *args, **kwargs):
+        if name == "authlib.integrations.starlette_client":
+            raise ModuleNotFoundError("missing optional transport", name="httpx")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", partial_install)
+    streamlit_auth.oidc_transport_available.cache_clear()
+    try:
+        assert not streamlit_auth.oidc_transport_available()
+    finally:
+        streamlit_auth.oidc_transport_available.cache_clear()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Job Objects")
+def test_windows_supervisor_job_cleans_descendant_on_exit():
+    script = """
+import subprocess, sys
+from src.windows_stand import contain_native_processes, fingerprint
+assert contain_native_processes()
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+print(child.pid, fingerprint(child.pid), flush=True)
+"""
+    from time import monotonic, sleep
+
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True,
+                            text=True, check=True, timeout=15)
+    pid, creation = result.stdout.split()
+    assert creation != "None"
+    deadline = monotonic() + 5.0
+    while stand.fingerprint(int(pid)) == creation and monotonic() < deadline:
+        sleep(.05)
+    assert stand.fingerprint(int(pid)) != creation
