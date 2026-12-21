@@ -85,6 +85,35 @@ def hits(qid="d11"):
     return [Hit(c, 1) for c in synthetic(case)[1]]
 
 
+def test_grounded_provider_failure_reaches_circuit(tmp_path):
+    from src.resilience import Circuit, CircuitOpen
+
+    now = [1.0]
+    circuit = Circuit("deepseek", threshold=2, cooldown=5, clock=lambda: now[0])
+    failure = HTTPError(URL, 503, "Fixture unavailable", {}, BytesIO(b""))
+    # Independent synthetic ledgers let the circuit observe both failures while
+    # each client's budget guard still holds unknown costs in its own ledger.
+    clients = []
+    fixtures = [("service", failure), ("timeout", TimeoutError()), ("recovery", envelope(reply()))]
+    for name, response in fixtures:
+        root = tmp_path / name
+        root.mkdir()
+        clients.append(transport(root, [response]))
+    evidence = hits()
+    for (client, _, requests), expected in zip(clients, ("http_503", "timeout")):
+        with pytest.raises(InvalidAnswer) as wrapped:
+            circuit.run(lambda: answer(client, evidence))
+        assert wrapped.value.code == expected
+        assert len(requests) == 1
+    client, _, requests = clients[-1]
+    with pytest.raises(CircuitOpen):
+        circuit.run(lambda: answer(client, evidence))
+    assert requests == []
+    now[0] += 6
+    validated, _ = circuit.run(lambda: answer(client, evidence))
+    assert validated.status == "answered" and len(requests) == 1
+
+
 def test_candidate_changes_only_system_prompt_for_false_premise():
     client = DeepSeek(None)
     evidence = hits("d10")

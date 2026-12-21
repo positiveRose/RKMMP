@@ -194,7 +194,14 @@ def writable_private_folder(folder):
     if os.name == "nt":
         command = (
             '$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User;'
-            '$p=$env:RKMMP_ACL_TARGET;$a=New-Object Security.AccessControl.DirectorySecurity;'
+            '$p=$env:RKMMP_ACL_TARGET;$old=Get-Acl -LiteralPath $p -ErrorAction Stop;'
+            '$rules=@($old.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]));'
+            'if($old.AreAccessRulesProtected -and $old.GetOwner([Security.Principal.SecurityIdentifier]) -eq $sid'
+            ' -and $rules.Count -eq 1 -and $rules[0].IdentityReference -eq $sid'
+            ' -and $rules[0].FileSystemRights -eq [Security.AccessControl.FileSystemRights]::FullControl'
+            ' -and $rules[0].AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow'
+            ' -and [int]$rules[0].InheritanceFlags -eq 3 -and [int]$rules[0].PropagationFlags -eq 0){exit 0};'
+            '$a=New-Object Security.AccessControl.DirectorySecurity;'
             '$a.SetOwner($sid);$a.SetAccessRuleProtection($true,$false);'
             '$r=New-Object Security.AccessControl.FileSystemAccessRule($sid,"FullControl",'
             '"ContainerInherit,ObjectInherit","None","Allow");$a.AddAccessRule($r);'

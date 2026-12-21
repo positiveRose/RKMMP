@@ -98,6 +98,7 @@ class Answer:
 class InvalidAnswer(ValueError):
     def __init__(self, error, raw, context):
         super().__init__(str(error))
+        self.code = getattr(error, "code", None)
         self.raw = raw
         self.context = context
 

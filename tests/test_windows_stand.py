@@ -102,3 +102,12 @@ print(child.pid, fingerprint(child.pid), flush=True)
     while stand.fingerprint(int(pid)) == creation and monotonic() < deadline:
         sleep(.05)
     assert stand.fingerprint(int(pid)) != creation
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows directory ACL")
+def test_grafana_private_folder_reopens_without_reapplying_acl(tmp_path):
+    root = tmp_path / "grafana-private"
+    assert monitoring.writable_private_folder(root) == root
+    (root / "fixture").write_text("synthetic", encoding="ascii")
+    assert monitoring.writable_private_folder(root) == root
+    assert (root / "fixture").read_text(encoding="ascii") == "synthetic"
