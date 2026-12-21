@@ -1,0 +1,242 @@
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+from threading import Event
+from time import sleep
+
+import pytest
+
+from config import Settings
+from src.access import Denied
+from src.audio_checkpoint import Execution, checksum, process_lock
+from src.audio_jobs import AudioQueue, JobRejected, LeaseLost, Limits
+from src.document_export import export_documents
+from src.job_worker import Worker
+from src.models import AlignedSegment, Dialogue
+from src.workspaces import AudioWorkspace
+
+
+@pytest.fixture
+def queue(ui_auth):
+    accounts, identity, _ = ui_auth
+    clock = [1000.]
+    service = AudioQueue(accounts, Limits(lease=3,deadline=60,stage_timeout=30), lambda:clock[0])
+    service.initialize()
+    service.initialize()
+    return service,identity,clock
+
+
+def input_job(queue,identity,data=b"synthetic"):
+    return queue.submit(identity,"sample.wav",data,Settings(device="cpu"))
+
+
+def transcript():
+    return Dialogue("sample.wav","ru",2,"test",{"S0":"S0"},[AlignedSegment(0,1,"S0","синтетика")])
+
+
+def test_atomic_claim_each_job_once_and_owner_scope(queue):
+    q,identity,_=queue
+    first=input_job(q,identity("alpha"))
+    assert first==input_job(q,identity("alpha"))
+    assert first!=input_job(q,identity("beta"))
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        selected=[job for job in pool.map(q.claim,map(str,range(8))) if job]
+    assert len(selected)==1 and selected[0].id==first
+    with pytest.raises(Denied):
+        q.get(identity("beta"),first)
+    with pytest.raises(Denied):
+        q.cancel(identity("operator"),first)
+
+
+def test_atomic_admission_and_disk_rejection(queue,monkeypatch):
+    q,identity,_=queue
+    q.limits=replace(q.limits,pending=2,per_owner=2)
+    def submit(i):
+        try:
+            return input_job(q,identity("alpha"),str(i).encode())
+        except JobRejected as error:
+            assert error.code=="queue_full"
+            return None
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        assert sum(item is not None for item in pool.map(submit,range(8)))==2
+    q.limits=replace(q.limits,pending=12)
+    monkeypatch.setattr(q,"disk_free",lambda:q.limits.reserve_mib*1024**2)
+    with pytest.raises(JobRejected,match="disk"):
+        input_job(q,identity("beta"))
+    assert q.list(identity("beta"))==[]
+
+
+def test_deadline_and_generation_cannot_finalize_twice(queue):
+    q,identity,clock=queue
+    key=input_job(q,identity("alpha"))
+    old=q.claim("old")
+    q.progress(old,"prepare",5)
+    clock[0]+=2
+    q.renew(old)
+    clock[0]+=2
+    assert q.claim("new") is None
+    clock[0]+=2
+    current=q.claim("new")
+    assert current.id==key and current.generation==old.generation+1
+    with pytest.raises(LeaseLost):
+        q.checkpoint(old,"export","test")
+    with pytest.raises(LeaseLost):
+        q.complete(old,old.generation,"result")
+    q.checkpoint(current,"export","test")
+    q.complete(current,current.generation,"result")
+    with pytest.raises(LeaseLost):
+        q.complete(current,current.generation,"result")
+    assert q.get(identity("alpha"),key).status=="completed"
+
+
+def test_revoke_after_submit_and_during_attempt_even_if_reenabled(queue):
+    q,identity,_=queue
+    user=identity("alpha")
+    admin=identity("operator")
+    pk=q.accounts.principal(user).id
+    key=input_job(q,user)
+    job=q.claim("one")
+    assert job.id==key
+    other=input_job(q,user,b"another")
+    q.accounts.update(admin,pk,role="USER",active=False)
+    with pytest.raises(LeaseLost):
+        q.renew(job)
+    with pytest.raises(Denied):
+        q.list(user)
+    q.accounts.update(admin,pk,role="USER",active=True)
+    assert q.claim("two") is None
+    assert q.get(user,key).status==q.get(user,other).status=="cancelled"
+
+
+def test_stage_restore_checks_content_and_dependency_chain(queue):
+    q,identity,clock=queue
+    input_job(q,identity("alpha"))
+    first=q.claim("one")
+    attempt=Execution(q,first,Event())
+    def pcm():
+        file=attempt.root/"incoming.wav"
+        file.write_bytes(b"synthetic pcm")
+        return file,1.0
+    attempt.pcm(pcm)
+    attempt.stage("diarization",lambda:{"version":1})
+    attempt.stage("transcription",lambda:{"version":1})
+    (attempt.root/"transcription.json").write_text("wrong")
+    clock[0]+=4
+    next_job=q.claim("two")
+    new=Execution(q,next_job,Event())
+    def unexpected():
+        pytest.fail("A valid stage was recomputed")
+    new.pcm(unexpected)
+    assert new.stage("diarization",unexpected)=={"version":1}
+    assert new.stage("transcription",lambda:{"version":2})=={"version":2}
+    assert new.reused==["prepare","diarization"]
+    with pytest.raises(LeaseLost):
+        attempt.stage("alignment",unexpected)
+
+
+def test_worker_publish_and_retry_dead_letter(queue,ui_auth):
+    q,identity,clock=queue
+    user=identity("alpha")
+    first=input_job(q,user)
+    def processor(*args,execution,output_dir,**kwargs):
+        execution.export(lambda:export_documents(transcript(),output_dir))
+    worker=Worker(q,processor=processor)
+    assert worker.run_one() and not worker.run_one()
+    assert q.get(user,first).status=="completed"
+    from src.access import Access
+    workspace=AudioWorkspace(Access(q.accounts,user))
+    assert "синтетика" in workspace.read(first,"txt").decode()
+    with pytest.raises(Denied):
+        AudioWorkspace(Access(q.accounts,identity("beta"))).read(first,"txt")
+    second=input_job(q,user,b"another")
+    def fail(*args,**kwargs):
+        raise OSError("controlled write error")
+    worker=Worker(q,processor=fail)
+    for i in range(3):
+        assert worker.run_one()
+        clock[0]+=10
+    assert q.get(user,second).status=="failed"
+    q.retry(user,second)
+    assert q.get(user,second).status=="queued"
+    with pytest.raises(JobRejected):
+        q.retry(user,second)
+
+
+def test_restart_reuses_export_and_renders_only_published_result(queue):
+    q,identity,clock=queue
+    user=identity("alpha")
+    key=input_job(q,user)
+    first=q.claim("one")
+    attempt=Execution(q,first,Event())
+    original=attempt.export(lambda:export_documents(transcript(),attempt.output))
+    assert q.get(user,key).result is None
+    clock[0]+=4
+    second=q.claim("two")
+    new=Execution(q,second,Event())
+    assert new.export(lambda:pytest.fail("valid export computed twice"))==original
+    q.complete(second,*new.export_reference)
+    assert q.get(user,key).status=="completed"
+    assert new.reused==["export"]
+
+
+def test_gpu_slot_held_by_an_independent_process(tmp_path):
+    lock=tmp_path/"device.lock"
+    code="from pathlib import Path; from src.audio_checkpoint import process_lock; import sys;\nwith process_lock(Path(sys.argv[1])): print('ready',flush=True); sys.stdin.buffer.read(1)"
+    child=subprocess.Popen([sys.executable,"-B","-c",code,str(lock)],stdin=subprocess.PIPE,stdout=subprocess.PIPE)
+    try:
+        assert child.stdout.readline()==b"ready\r\n" or child.poll() is None
+        with pytest.raises(TimeoutError), process_lock(lock):
+            pytest.fail("Second process obtained the device slot")
+    finally:
+        child.stdin.close()
+        child.wait(timeout=8)
+        child.stdout.close()
+    with process_lock(lock):
+        assert child.returncode==0
+
+
+def test_task_deadline_and_retention_only_scratch(queue):
+    from os import utime
+    from src.retention import prune
+    q,identity,clock=queue
+    first=input_job(q,identity("alpha"))
+    running=q.claim("worker")
+    directory=q.attempt_root(running)/"rkmm_stage1_fixture"
+    directory.mkdir(parents=True)
+    file=directory/("audio_"+"0"*32+".wav")
+    file.write_bytes(b"synthetic pcm")
+    original=q.input_file(running)
+    unknown=directory/"unmanaged.wav"
+    unknown.write_bytes(b"leave intact")
+    utime(file,(100,100))
+    for _ in range(29):
+        clock[0]+=2
+        q.renew(running)
+    clock[0]+=3
+    with pytest.raises(LeaseLost):
+        q.renew(running)
+    q.cancel(identity("alpha"),first)
+    assert q.claim("new") is None
+    clock[0]+=9*86400
+    assert prune(q.accounts,clock=q.clock)==(1,13)
+    assert file.exists()
+    assert prune(q.accounts,apply=True,clock=q.clock)==(1,13)
+    assert not file.exists() and unknown.exists() and original.exists()
+
+
+def test_ffmpeg_rejects_audio_above_configured_duration(tmp_path):
+    import wave
+    from src.audio_processor import prepare_audio
+
+    source=tmp_path/"limited.wav"
+    with wave.open(str(source),"wb") as file:
+        file.setnchannels(1)
+        file.setsampwidth(2)
+        file.setframerate(16000)
+        file.writeframes(b"\0" * (16000*2*2))
+    with pytest.raises(ValueError,match="длительность"):
+        prepare_audio(source,tmp_path/"work",max_duration=1)
+    assert not list((tmp_path/"work").glob("*.wav"))

@@ -1,0 +1,269 @@
+{
+  "uid": "rkmmp-overview",
+  "title": "Overview",
+  "schemaVersion": 39,
+  "timezone": "browser",
+  "refresh": "30s",
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Operations, 1 h",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "rkmmp-prom"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "No samples"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(increase(rkmmp_operations_total[1h]))",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "rkmmp-prom"
+          }
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Operations per second",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "rkmmp-prom"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "noValue": "No samples"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (operation)(rate(rkmmp_operations_total[5m]))",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "rkmmp-prom"
+          }
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Failure ratio",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "rkmmp-prom"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "noValue": "No samples"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(rkmmp_operations_total{status!=\"success\"}[5m])) / clamp_min(sum(rate(rkmmp_operations_total[5m])), 0.000001)",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "rkmmp-prom"
+          }
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Operation P50",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "rkmmp-prom"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "noValue": "No samples"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.5,sum by (le,operation)(rate(rkmmp_operation_duration_seconds_bucket[5m])))",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "rkmmp-prom"
+          }
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Operation P95",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "rkmmp-prom"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "noValue": "No samples"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95,sum by (le,operation)(rate(rkmmp_operation_duration_seconds_bucket[5m])))",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "rkmmp-prom"
+          }
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Operation P99",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "rkmmp-prom"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "noValue": "No samples"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.99,sum by (le,operation)(rate(rkmmp_operation_duration_seconds_bucket[5m])))",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "rkmmp-prom"
+          }
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "Scrape targets",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "rkmmp-prom"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "No samples"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "up{job=~\"rkmmp_.*\"}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "rkmmp-prom"
+          }
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "title": "Active operations",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "rkmmp-prom"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "No samples"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (operation)(rkmmp_operations_in_progress)",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "rkmmp-prom"
+          }
+        }
+      ]
+    }
+  ]
+}

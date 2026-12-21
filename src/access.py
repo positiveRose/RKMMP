@@ -214,6 +214,9 @@ class Accounts:
                     and db.execute("SELECT count(*) FROM users WHERE role='ADMIN' AND active=1").fetchone() == (1,)):
                 forbid("last_admin")
             db.execute("UPDATE users SET role=?,active=? WHERE id=?", (role, active, target))
+            if not active and db.execute("SELECT 1 FROM sqlite_master WHERE name='audio_jobs'").fetchone():
+                db.execute("""UPDATE audio_jobs SET cancel_requested=1 WHERE owner=?
+                              AND status IN ('queued','running','retry_wait')""", (target,))
             self._audit(db, principal.id, target, "update")
         security_event("account", "update")
         return True

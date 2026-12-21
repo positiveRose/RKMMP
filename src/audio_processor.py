@@ -26,7 +26,7 @@ def ffmpeg_path():
         raise RuntimeError('FFmpeg не найден. Установите imageio-ffmpeg или задайте FFMPEG_PATH.') from exc
 
 
-def prepare_audio(source: Path, directory: Path):
+def prepare_audio(source: Path, directory: Path, *, max_duration=None, runner=None):
     import soundfile as sf
     source = Path(source).resolve()
     if source.suffix.lower() not in SUPPORTED:
@@ -37,13 +37,21 @@ def prepare_audio(source: Path, directory: Path):
     target = directory / f'audio_{uuid.uuid4().hex}.wav'
     command = [ffmpeg_path(), '-nostdin', '-hide_banner', '-loglevel', 'error', '-n', '-i', str(source),
                '-map', '0:a:0', '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', str(target)]
+    if max_duration is not None:
+        # Restrict demuxing to supported local containers and cap the decoded output.
+        command[5:5] = ["-protocol_whitelist", "file,pipe", "-format_whitelist",
+                        "wav,mp3,mov,flac,matroska,webm"]
+        command[-1:-1] = ["-t", str(max_duration + .125)]
+    run = runner or subprocess.run
     try:
-        done = subprocess.run(command, capture_output=True, timeout=3600, check=False)
+        done = run(command, capture_output=True, timeout=3600, check=False)
     except subprocess.TimeoutExpired as exc:
         target.unlink(missing_ok=True)
         raise RuntimeError('Превышено время преобразования FFmpeg (1 час).') from exc
     if done.returncode:
         target.unlink(missing_ok=True)
+        if max_duration is not None:
+            raise ValueError('Не удалось прочитать аудиодорожку.')
         raise RuntimeError('FFmpeg не смог прочитать аудиодорожку.')
     try:
         info = sf.info(target)
@@ -53,4 +61,7 @@ def prepare_audio(source: Path, directory: Path):
     if info.frames == 0 or info.samplerate != 16000 or info.channels != 1:
         target.unlink(missing_ok=True)
         raise ValueError('Некорректная или пустая аудиодорожка.')
+    if max_duration is not None and info.frames > max_duration * 16000:
+        target.unlink(missing_ok=True)
+        raise ValueError('Превышена допустимая длительность аудио.')
     return target, info.duration

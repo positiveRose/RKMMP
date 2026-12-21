@@ -1,9 +1,12 @@
 """Owner-scoped web application storage. CLI and research entry points use their own paths."""
 import json
+import sqlite3
 from pathlib import Path
 from uuid import uuid4
 
-from src.access import Denied, forbid, private_path, private_sqlite
+from src.access import ID, Denied, forbid, private_path, private_sqlite
+from src.audio_jobs import AudioQueue, JobRejected
+from src.audio_checkpoint import artifact_files
 from src.audio_processor import SUPPORTED
 from src.document_export import export_documents
 from src.models import Dialogue
@@ -75,6 +78,17 @@ class RagWorkspace:
 class AudioWorkspace:
     def __init__(self, access):
         self.access = access
+        self.queue = AudioQueue(access.accounts)
+
+    def enqueue(self, name, payload, settings, *, correlation_id=None):
+        return self.queue.submit(self.access.identity,name,payload,settings,correlation_id=correlation_id)
+
+    def jobs(self):
+        try:
+            self.queue.ready()
+            return self.queue.list(self.access.identity)
+        except (sqlite3.Error,JobRejected):
+            return None
 
     def _folder(self, name):
         return private_path(self.access.directory() / name)
@@ -111,16 +125,23 @@ class AudioWorkspace:
                 or reference[-1:] in {" ", "."} or any(x in reference for x in ("/", "\\", ":"))
                 or extension not in FORMATS):
             forbid()
-        target = private_path(self._folder("results") / reference / ("transcript." + extension))
+        if ID.fullmatch(reference):
+            job = self.queue.get(self.access.identity,reference)
+            if job.status!="completed" or not job.result:
+                forbid()
+            generation,folder = json.loads(job.result)
+            target = artifact_files(self.queue,job,generation,folder)[extension]
+        else:
+            target = private_path(self._folder("results") / reference / ("transcript." + extension))
         if not target.is_file() or target.stat().st_size > MAX_SESSION_EXPORT:
             forbid()
         return target
 
     def completed(self):
         outputs = self._folder("results")
+        completed = [job.id for job in self.jobs() or () if job.status=="completed"]
         if not outputs.exists():
-            return ()
-        completed = []
+            return tuple(completed)
         for candidate in outputs.iterdir():
             if candidate.name.startswith("."):
                 continue

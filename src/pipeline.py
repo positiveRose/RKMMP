@@ -20,7 +20,7 @@ class WorkerFailure(RuntimeError):
     code = "worker"
 
 
-def run_stage(stage, audio, settings, work, warnings):
+def run_stage(stage, audio, settings, work, warnings, *, runner=None, gpu_lock=None):
     config_path = work / 'settings.json'
     config_path.write_text(json.dumps(settings.to_dict()), encoding='utf-8')
     devices = ('cuda', 'cpu') if settings.device == 'auto' else (settings.device,)
@@ -31,9 +31,12 @@ def run_stage(stage, audio, settings, work, warnings):
         result_path = work / f'{stage}_{device}.json'
         command = [sys.executable, '-m', 'src.worker', stage, str(audio), str(config_path), str(result_path), device]
         env = dict(os.environ, PYTHONIOENCODING='utf-8')
+        if gpu_lock and device == "cuda":
+            env["RKMMP_JOB_GPU_LOCK"] = str(gpu_lock)
+        run = runner or subprocess.run
         try:
             with observe("audio", stage=stage, device=device):
-                done = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, timeout=14400)
+                done = run(command, cwd=ROOT, env=env, capture_output=True, timeout=14400)
                 if done.returncode != 0:
                     raise WorkerFailure(f'{stage}/{device}: процесс завершился с кодом {done.returncode}.')
                 try:
@@ -57,13 +60,13 @@ def run_stage(stage, audio, settings, work, warnings):
     raise WorkerFailure('\n'.join(errors) + '\nПроверьте доступность локальных моделей и устройства.') from None
 
 
-def process_recording(source: Path, settings: Settings, progress=None, source_name=None, *, output_dir=None, temporary_dir=None):
+def process_recording(source: Path, settings: Settings, progress=None, source_name=None, *, output_dir=None, temporary_dir=None, execution=None):
     with observe("audio") as measurement:
         return _process_recording(source, settings, progress, source_name, measurement,
-                                  output_dir or OUTPUTS, temporary_dir)
+                                  output_dir or OUTPUTS, temporary_dir, execution)
 
 
-def _process_recording(source, settings, progress, source_name, measurement, output_dir, temporary_dir):
+def _process_recording(source, settings, progress, source_name, measurement, output_dir, temporary_dir, execution):
     progress = progress or (lambda value, message: None)
     warnings = []
     archive = output_dir / ('processing_' + datetime.now().strftime('%Y%m%d_%H%M%S_') + uuid.uuid4().hex)
@@ -72,40 +75,51 @@ def _process_recording(source, settings, progress, source_name, measurement, out
         'source_name': source_name or Path(source).name, 'settings': settings.to_dict()},
         ensure_ascii=False, allow_nan=False, indent=2), encoding='utf-8')
     # Stages run sequentially in separate processes. A process exits before the next model loads.
+    stage = execution.stage if execution else lambda name, fn: fn()
+    options = dict(runner=execution.run, gpu_lock=execution.gpu_lock) if execution else {}
     with tempfile.TemporaryDirectory(prefix='rkmm_stage1_', dir=temporary_dir) as temporary:
         work = Path(temporary)
         progress(5, 'Проверка и преобразование аудиодорожки')
         with observe('audio', stage='prepare', device='cpu'):
-            audio, duration = prepare_audio(source, work)
+            if execution:
+                audio, duration = execution.pcm(
+                    lambda: prepare_audio(source, work, max_duration=execution.job.duration_limit, runner=execution.run))
+            else:
+                audio, duration = prepare_audio(source, work)
         measurement.audio(duration)
         progress(15, 'Акустическая диаризация Community-1')
-        diar = run_stage('diarization', audio, settings, archive, warnings)
+        diar = stage('diarization', lambda: run_stage('diarization', audio, settings, archive, warnings, **options))
         regular, exclusive, speakers = normalize_speakers([Turn(**t) for t in diar['regular']], [Turn(**t) for t in diar['exclusive']])
         progress(50, 'Распознавание русской речи faster-whisper')
-        transcription = run_stage('transcription', audio, settings, archive, warnings)
-        segments = [TranscriptSegment(s['start'], s['end'], s['text'], [Word(**w) for w in s['words']]) for s in transcription['segments']]
-        diagnostics = list(transcription.get('diagnostics', []))
-        with observe('audio', stage='alignment', device='cpu'):
-            aligned = align(segments, regular, exclusive, settings.merge_gap, settings.min_speaker_coverage, diagnostics)
-            details = result_diagnostics(transcription, segments, regular, duration, diagnostics)
-        warnings.extend(details.pop('warnings'))
+        transcription = stage('transcription', lambda: run_stage('transcription', audio, settings, archive, warnings, **options))
         progress(85, 'Сопоставление слов и говорящих')
-        dialogue = Dialogue(source_name or Path(source).name, transcription['language'], duration,
-            datetime.now(timezone.utc).isoformat(), speakers,
-            aligned,
-            regular, exclusive, overlapping_intervals(regular),
-            {'settings': settings.to_dict(), 'diarization_device': diar['device'],
-             'transcription_device': transcription['device'], 'compute_type': transcription['compute_type'],
-             'warnings': warnings, 'manual_edits': False,
-             'processing_artifacts': archive.name if temporary_dir else str(archive), **details})
-        dialogue.metadata['versions'] = {}
-        for name in ('pyannote.audio', 'torch', 'torchaudio', 'faster-whisper', 'ctranslate2', 'av'):
-            try:
-                dialogue.metadata['versions'][name] = importlib.metadata.version(name)
-            except importlib.metadata.PackageNotFoundError:
-                dialogue.metadata['versions'][name] = None
+
+        def aligned_dialogue():
+            segments = [TranscriptSegment(s['start'], s['end'], s['text'], [Word(**w) for w in s['words']]) for s in transcription['segments']]
+            diagnostics = list(transcription.get('diagnostics', []))
+            with observe('audio', stage='alignment', device='cpu'):
+                aligned = align(segments, regular, exclusive, settings.merge_gap, settings.min_speaker_coverage, diagnostics)
+                details = result_diagnostics(transcription, segments, regular, duration, diagnostics)
+            warnings.extend(details.pop('warnings'))
+            dialogue = Dialogue(source_name or Path(source).name, transcription['language'], duration,
+                datetime.now(timezone.utc).isoformat(), speakers,
+                aligned,
+                regular, exclusive, overlapping_intervals(regular),
+                {'settings': settings.to_dict(), 'diarization_device': diar['device'],
+                 'transcription_device': transcription['device'], 'compute_type': transcription['compute_type'],
+                 'warnings': warnings, 'manual_edits': False,
+                 'processing_artifacts': archive.name if temporary_dir else str(archive), **details})
+            dialogue.metadata['versions'] = {}
+            for name in ('pyannote.audio', 'torch', 'torchaudio', 'faster-whisper', 'ctranslate2', 'av'):
+                try:
+                    dialogue.metadata['versions'][name] = importlib.metadata.version(name)
+                except importlib.metadata.PackageNotFoundError:
+                    dialogue.metadata['versions'][name] = None
+            return dialogue.to_dict()
+
+        dialogue = Dialogue.from_dict(stage('alignment', aligned_dialogue))
         progress(95, 'Создание DOCX, TXT и JSON')
         with observe('audio', stage='export', device='cpu'):
-            paths = export_documents(dialogue, output_dir)
+            paths = execution.export(lambda: export_documents(dialogue, output_dir)) if execution else export_documents(dialogue, output_dir)
         progress(100, 'Обработка завершена')
         return dialogue, paths

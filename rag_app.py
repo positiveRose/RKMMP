@@ -5,13 +5,16 @@ import sqlite3
 
 import streamlit as st
 from config import project_path
-from src.observability import error_type, observe, start_metrics_server
+from src.health import readiness
+from src.observability import correlation, error_type, observe, retrieval_fallback, start_metrics_server
 
 from src.rag.answers import AnswerGenerator, LlamaServer
 from src.rag.deepseek import DeepSeek, DeepSeekBackend, DeepSeekError, MODEL
 from src.rag.documents import MAX_FILE
 from src.rag.external_budget import Ledger, Policy
 from src.rag.search import BM25, SearchFilter, split_document
+from src.resilience import CircuitOpen, provider_circuit
+from src.access import Denied
 from src.streamlit_auth import require_access
 from src.workspaces import CONFIG, RagWorkspace
 
@@ -41,6 +44,11 @@ def cached_generator(port):
     return AnswerGenerator(LlamaServer(port))
 
 
+@st.cache_resource(max_entries=2)
+def cached_circuit(backend):
+    return provider_circuit(backend)
+
+
 def deepseek_generator(owner):
     DeepSeek.require_key()
     policy_path = os.environ.get("RKMMP_DEEPSEEK_POLICY")
@@ -48,7 +56,10 @@ def deepseek_generator(owner):
     if not policy_path or not ledger_path:
         raise ValueError("Укажите файл согласованных лимитов и путь общего журнала DeepSeek")
     policy = Policy.from_file(project_path(policy_path))
-    client = DeepSeek(Ledger(project_path(ledger_path), policy), os.environ.get("RKMMP_RAG_MODEL", MODEL))
+    client = DeepSeek(Ledger(project_path(ledger_path), policy), os.environ.get("RKMMP_RAG_MODEL", MODEL),
+                      connect_timeout=float(os.getenv("RKMMP_LLM_CONNECT_TIMEOUT","10")),
+                      timeout=float(os.getenv("RKMMP_LLM_READ_TIMEOUT","60")),
+                      deadline=float(os.getenv("RKMMP_LLM_DEADLINE","75")))
     return AnswerGenerator(DeepSeekBackend(client, "streamlit-grounded-v1:" + owner), client.max_output)
 
 
@@ -74,7 +85,7 @@ def display_source(chunk, source_id=None):
 
 
 def app():
-    start_metrics_server()
+    start_metrics_server(health=lambda:readiness("rag"))
     st.set_page_config(page_title="Поиск по документам")
     st.title("Поиск по документам")
     access = require_access(demo)
@@ -164,42 +175,57 @@ def app():
     snapshot = sorted((doc.id, doc.version) for doc in docs)
     search_scope = (scope_id, scope_version, scope_meeting, scope_speaker, interval)
     if submitted:
-        st.session_state.pop("search_result", None)
-        if not query.strip():
-            st.info("Введите вопрос.")
-        else:
-            try:
-                provider = None
-                if method != "BM25":
-                    from src.rag.embeddings import REVISION
-                    provider = cached_e5(str(project_path(e5_path)), os.environ.get("RKMMP_RAG_E5_DEVICE", "cpu"), REVISION)
-                snapshot, hits = store.search(query, method, top_k, SearchFilter(*search_scope),
-                                              provider, rebuild)
-                answer = context = generation_error = None
-                if ask and hits:
-                    if not consent:
-                        generation_error = "Подтвердите передачу выбранных фрагментов в DeepSeek."
-                    else:
-                        try:
-                            store.verify(snapshot)
-                            with observe("generation", backend=provider_name) as generation:
-                                if provider_name == "deepseek":
-                                    generator = deepseek_generator(access.principal().id)
-                                elif provider_name == "local":
-                                    generator = cached_generator(int(generator_port))
+        with correlation():
+            st.session_state.pop("search_result", None)
+            if not query.strip():
+                st.info("Введите вопрос.")
+            else:
+                try:
+                    try:
+                        provider = None
+                        if method != "BM25":
+                            from src.rag.embeddings import REVISION
+                            provider = cached_e5(str(project_path(e5_path)), os.environ.get("RKMMP_RAG_E5_DEVICE", "cpu"), REVISION)
+                        snapshot, hits = store.search(query, method, top_k, SearchFilter(*search_scope),
+                                                      provider, rebuild)
+                    except Denied:
+                        raise
+                    except (ImportError,OSError,RuntimeError,ValueError):
+                        if method == "BM25":
+                            raise
+                        st.warning("Векторный поиск недоступен. Показаны результаты BM25.")
+                        retrieval_fallback(method.lower())
+                        snapshot, hits = store.search(query, "BM25", top_k, SearchFilter(*search_scope))
+                    answer = context = generation_error = None
+                    if ask and hits:
+                        if not consent:
+                            generation_error = "Подтвердите передачу выбранных фрагментов в DeepSeek."
+                        else:
+                            try:
+                                store.verify(snapshot)
+                                with observe("generation", backend=provider_name) as generation:
+                                    if provider_name == "deepseek":
+                                        generator = deepseek_generator(access.principal().id)
+                                    elif provider_name == "local":
+                                        generator = cached_generator(int(generator_port))
+                                    else:
+                                        raise ValueError("Неизвестный провайдер генерации")
+                                    action = lambda: generator.generate(query,hits)
+                                    answer, context = (cached_circuit("deepseek").run(action)
+                                                       if provider_name=="deepseek" else action())
+                                    generation.answer(answer.status)
+                            except (ImportError, ValueError, OSError, RuntimeError, sqlite3.Error) as error:
+                                retrieval_fallback(provider_name)
+                                if isinstance(error,CircuitOpen):
+                                    generation_error = "Генерация временно приостановлена. Источники доступны."
+                                elif isinstance(error, DeepSeekError) and error.code in {"missing_key", "bad_key"}:
+                                    generation_error = "Проверьте настройку DEEPSEEK_API_KEY."
                                 else:
-                                    raise ValueError("Неизвестный провайдер генерации")
-                                answer, context = generator.generate(query, hits)
-                                generation.answer(answer.status)
-                        except (ImportError, ValueError, OSError, RuntimeError, sqlite3.Error) as error:
-                            if isinstance(error, DeepSeekError) and error.code in {"missing_key", "bad_key"}:
-                                generation_error = "Проверьте настройку DEEPSEEK_API_KEY."
-                            else:
-                                generation_error = f"Проверьте параметры генерации ({error_type(error)})."
-                store.verify(snapshot)
-                st.session_state["search_result"] = (snapshot, search_scope, hits, answer, context, generation_error)
-            except (ImportError, ValueError, OSError, RuntimeError, sqlite3.Error) as error:
-                st.error(f"Поиск не выполнен ({error_type(error)}).")
+                                    generation_error = f"Проверьте параметры генерации ({error_type(error)})."
+                    store.verify(snapshot)
+                    st.session_state["search_result"] = (snapshot, search_scope, hits, answer, context, generation_error)
+                except (ImportError, ValueError, OSError, RuntimeError, sqlite3.Error) as error:
+                    st.error(f"Поиск не выполнен ({error_type(error)}).")
     result = st.session_state.get("search_result")
     if result:
         try:

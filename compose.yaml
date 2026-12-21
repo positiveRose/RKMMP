@@ -1,0 +1,83 @@
+x-app: &application
+  build:
+    context: .
+    target: core
+  init: true
+  restart: on-failure:5
+  security_opt: [no-new-privileges:true]
+  cap_drop: [ALL]
+  environment: &environment
+    RKMMP_AUTH_ROOT: /var/lib/rkmmp/private
+    RKMMP_AUTH_MODE: oidc
+    RKMMP_OIDC_ISSUER: ${RKMMP_OIDC_ISSUER:-}
+    RKMMP_METRICS_INTERNAL: "1"
+    RKMMP_METRICS_PORT: "9464"
+    RKMMP_LOG_DIR: /var/lib/rkmmp/logs
+    STREAMLIT_BROWSER_GATHER_USAGE_STATS: "false"
+  healthcheck:
+    test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:9464/ready', timeout=2).close()"]
+    interval: 15s
+    timeout: 4s
+    retries: 3
+    start_period: 30s
+  volumes:
+    - private:/var/lib/rkmmp
+
+services:
+  rag:
+    <<: *application
+    ports: ["127.0.0.1:8502:8501"]
+    volumes:
+      - private:/var/lib/rkmmp
+      - ${RKMMP_RAG_SECRETS_FILE:-./.streamlit/oidc.example.toml}:/app/.streamlit/secrets.toml:ro
+  audio:
+    <<: *application
+    profiles: [speech]
+    ports: ["127.0.0.1:8501:8501"]
+    command: ["python", "-m", "src.web_service", "audio", "--server.address=0.0.0.0"]
+    volumes:
+      - private:/var/lib/rkmmp
+      - ${RKMMP_AUDIO_SECRETS_FILE:-./.streamlit/oidc.example.toml}:/app/.streamlit/secrets.toml:ro
+  worker:
+    <<: *application
+    profiles: [speech]
+    build: {context: ".", target: speech}
+    command: ["python", "-m", "src.job_worker", "--export-queue", "--cpu-only"]
+    stop_grace_period: 20s
+    environment:
+      <<: *environment
+      HF_HOME: /var/lib/rkmmp/model-cache
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    profiles: [monitoring]
+    restart: on-failure:5
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.path=/prometheus", "--storage.tsdb.retention.time=15d", "--storage.tsdb.retention.size=1GB"]
+    volumes:
+      - ./deploy/prometheus:/etc/prometheus:ro
+      - metrics:/prometheus
+  grafana:
+    image: grafana/grafana:13.4.0-ubuntu
+    profiles: [monitoring]
+    restart: on-failure:5
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/grafana_password
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    ports: ["127.0.0.1:3000:3000"]
+    secrets: [grafana_password]
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+
+secrets:
+  grafana_password:
+    file: ${RKMMP_GRAFANA_PASSWORD_FILE:-./local/grafana-password}
+volumes:
+  private: {}
+  metrics: {}
+  grafana_data: {}

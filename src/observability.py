@@ -39,6 +39,8 @@ _DEFINITIONS = {
     "authorization_denied_total": ("counter", ("error_type",), "Denied server-side access checks", ()),
     "session_expirations_total": ("counter", (), "Observed expired sessions", ()),
     "account_state_changes_total": ("counter", ("action",), "Committed local account changes", ()),
+    "circuit_state": ("gauge", ("backend",), "Circuit 0 closed, 1 open, 2 half-open", ()),
+    "fallbacks_total": ("counter", ("backend",), "Fallback to available retrieval", ()),
     "operations_total": ("counter", ("operation", "status"), "Completed operation scopes", ()),
     "operation_duration_seconds": ("histogram", ("operation", "status"), "Operation wall time", _DURATION),
     "operations_in_progress": ("gauge", ("operation",), "Active scopes in this process", ()),
@@ -240,6 +242,17 @@ def _log_event(operation, stage, backend, status, failure, elapsed, directory):
         pass
 
 
+@contextmanager
+def correlation(identifier=None):
+    """Reuse the operation ID across nested stages and an audio queue worker."""
+    value = identifier or _context.get() or uuid4().hex
+    token = _context.set(value)
+    try:
+        yield value
+    finally:
+        _context.reset(token)
+
+
 class Observation:
     def __init__(self):
         self.result_count = None
@@ -380,25 +393,35 @@ class _Handler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        if self.path != "/metrics" or not enabled():
-            self.send_error(404)
-            return
         try:
-            payload = _registry.render().encode("utf-8")
+            if self.path == "/live":
+                payload, status, media = b'{"status":"healthy"}',200,"application/json"
+            elif self.path == "/ready" and self.server.health is not None:
+                ready = self.server.health()
+                payload, status, media = (json.dumps(ready).encode(),
+                                          503 if ready["status"]=="unavailable" else 200,
+                                          "application/json")
+            elif self.path == "/metrics" and enabled():
+                local = _registry.render()
+                dynamic = self.server.metrics() if self.server.metrics is not None else ""
+                payload,status,media = (local+dynamic).encode("utf-8"),200,"text/plain; version=0.0.4; charset=utf-8"
+            else:
+                self.send_error(404)
+                return
         except Exception:
             self.send_error(503)
             return
-        self.send_response(200)
-        self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-        self.send_header("Content-Length", str(len(payload)))
+        self.send_response(status)
+        self.send_header("Content-Type",media)
+        self.send_header("Content-Length",str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
 
 
-def start_metrics_server():
+def start_metrics_server(*, metrics=None, health=None):
     """Optional one-per-process endpoint. No listener unless a port is configured."""
     global _server, _server_port
-    if not enabled():
+    if not enabled() and health is None:
         return None
     value = os.getenv("RKMMP_METRICS_PORT")
     if not value:
@@ -413,7 +436,9 @@ def start_metrics_server():
             port = int(value)
             if not 1 <= port <= 65535:
                 return None
-            server = ThreadingHTTPServer(("127.0.0.1", port), _Handler)
+            address = "0.0.0.0" if os.getenv("RKMMP_METRICS_INTERNAL")=="1" else "127.0.0.1"
+            server = ThreadingHTTPServer((address, port), _Handler)
+            server.health, server.metrics = health, metrics
             try:
                 Thread(target=server.serve_forever, name="rkmmp-metrics", daemon=True).start()
             except Exception:
@@ -450,3 +475,21 @@ def security_event(event, category=None):
             _registry.add(name, labels)
     except Exception:
         pass
+
+
+def circuit_state(backend, value):
+    if enabled() and backend in {"deepseek","local"} and value in (0,1,2):
+        try:
+            with _registry.lock:
+                _registry.series["circuit_state",(backend,)]=value
+        except Exception:
+            return
+
+
+def retrieval_fallback(backend):
+    if enabled() and backend in _BACKEND:
+        try:
+            with _registry.lock:
+                _registry.add("fallbacks_total",(backend,))
+        except Exception:
+            return

@@ -1,16 +1,19 @@
 r"""Run: .venv\Scripts\python.exe -m streamlit run app.py"""
 from base64 import b64encode
 import uuid
+import sqlite3
 import streamlit as st
 from config import Settings
 from src.audio_processor import SUPPORTED
+from src.audio_jobs import JobRejected
 from src.document_export import timestamp
 from src.models import Dialogue
 from src.streamlit_auth import require_access
 from src.workspaces import AudioWorkspace, FORMATS
-from src.observability import error_type, observe, start_metrics_server
+from src.health import readiness
+from src.observability import correlation, error_type, observe, start_metrics_server
 
-start_metrics_server()
+start_metrics_server(health=lambda:readiness("audio"))
 st.set_page_config(page_title='РКММП — анализ диалогов', layout='wide')
 st.title('Распознавание речевых диалогов')
 st.caption('Базовая версия · локальная обработка · русский язык')
@@ -25,7 +28,8 @@ processing, results = st.tabs(['Обработка', 'Результаты'])
 
 with processing:
     st.info('При первом запуске загружаются веса моделей. Аудио обрабатывается локально. Для Community-1 примите условия на Hugging Face и задайте HF_TOKEN в .env.')
-    uploaded = st.file_uploader('Аудио или видео', type=[s[1:] for s in sorted(SUPPORTED)])
+    uploaded = st.file_uploader('Аудио или видео', type=[s[1:] for s in sorted(SUPPORTED)],
+                                max_upload_size=workspace.queue.limits.upload_mib)
     model = st.selectbox('Модель распознавания', ['tiny', 'base', 'small', 'medium', 'large-v3', 'turbo'], index=2)
     count = st.number_input('Количество говорящих (0 — автоматически)', min_value=0, max_value=50, value=0)
     device = st.selectbox('Устройство', ['auto', 'cpu', 'cuda'], help='auto: попытка GPU, при ошибке — повтор на CPU. cuda: ошибки показываются без перехода на CPU.')
@@ -33,19 +37,44 @@ with processing:
         beam = st.number_input('Размер луча поиска', min_value=1, max_value=10, value=5)
         vad = st.checkbox('Фильтр речевой активности (VAD)', value=True)
         context = st.checkbox('Учитывать текст предыдущего сегмента', value=False)
-    if st.button('Начать обработку', disabled=uploaded is None, type='primary'):
+    jobs = workspace.jobs()
+    if jobs is None:
+        st.warning("Очередь аудио не настроена или недоступна.")
+    if st.button('Начать обработку', disabled=uploaded is None or jobs is None, type='primary'):
         try:
-            with observe("audio_upload"):
-                bar = st.progress(0, text='Подготовка')
-                reference = workspace.record(uploaded.name, uploaded.getbuffer(),
-                    Settings(model=model, num_speakers=count or None, device=device, beam_size=beam,
-                             vad_filter=vad, condition_on_previous_text=context),
-                    lambda value, text: bar.progress(value, text=text))
-            st.session_state['reference'] = reference
-            st.session_state['revision'] = uuid.uuid4().hex
-            st.success('Готово. Откройте раздел «Результаты».')
-        except Exception as exc:
-            st.error(f"Не удалось завершить операцию ({error_type(exc)}).")
+            with correlation() as operation_id, observe("audio_upload"):
+                job = workspace.enqueue(uploaded.name,uploaded.getbuffer(),
+                    Settings(model=model,num_speakers=count or None,device=device,beam_size=beam,
+                             vad_filter=vad,condition_on_previous_text=context), correlation_id=operation_id)
+            st.session_state["queued_notice"] = job
+            st.rerun()
+        except JobRejected as exc:
+            message = {"queue_full":"Очередь заполнена.","rate_limit":"Слишком много новых заданий.",
+                       "disk":"Недостаточно места для безопасной обработки.","size":"Размер файла превышает лимит."}
+            st.warning(message.get(exc.code,"Задание не принято."))
+        except (OSError,ValueError,RuntimeError,sqlite3.Error) as exc:
+            st.error(f"Не удалось сохранить задание ({error_type(exc)}).")
+    if submitted := st.session_state.pop("queued_notice",None):
+        st.success(f"Задание принято: {submitted}")
+    if jobs:
+        names = {"queued":"Ожидает","running":"Обрабатывается","retry_wait":"Ожидает повтора",
+                 "completed":"Готово","failed":"Требуется проверка","cancelled":"Отменено"}
+        st.button("Обновить состояния")
+        for job in jobs:
+            with st.expander(f"{job.source_name} · {names[job.status]} · {job.id[:8]}"):
+                st.progress(job.progress)
+                try:
+                    if job.status in {"queued","running","retry_wait"}:
+                        if st.button("Отменить",key="cancel_"+job.id):
+                            workspace.queue.cancel(workspace.access.identity,job.id)
+                            st.rerun()
+                    elif job.status=="failed":
+                        st.text(f"Причина: {job.error}. Попыток: {job.attempts}.")
+                        if st.button("Поставить повторно",key="retry_"+job.id):
+                            workspace.queue.retry(workspace.access.identity,job.id)
+                            st.rerun()
+                except (OSError,RuntimeError,ValueError,sqlite3.Error):
+                    st.warning("Изменить состояние задания не удалось.")
 
 with results:
     current = st.session_state.get("reference")
