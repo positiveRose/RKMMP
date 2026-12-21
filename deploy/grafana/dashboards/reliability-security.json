@@ -328,6 +328,38 @@
           }
         }
       ]
+    },
+    {
+      "id": 11,
+      "title": "Rejected admissions",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "rkmmp-prom"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 40,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "No samples"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "increase(rkmmp_queue_events_total{status=~\"rejected_.*\"}[15m])",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "rkmmp-prom"
+          }
+        }
+      ]
     }
   ]
 }

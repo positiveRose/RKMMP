@@ -97,7 +97,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(rate(rkmmp_operations_total{status!=\"success\"}[5m])) / clamp_min(sum(rate(rkmmp_operations_total[5m])), 0.000001)",
+          "expr": "((sum(rate(rkmmp_operations_total{status!=\"success\"}[5m])) or on() (sum(rate(rkmmp_operations_total[5m])) * 0)) / (sum(rate(rkmmp_operations_total[5m])) > 0))",
           "datasource": {
             "type": "prometheus",
             "uid": "rkmmp-prom"
@@ -258,6 +258,38 @@
         {
           "refId": "A",
           "expr": "sum by (operation)(rkmmp_operations_in_progress)",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "rkmmp-prom"
+          }
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "title": "Audio worker available",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "rkmmp-prom"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 32,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "No samples"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rkmmp_worker_available",
           "datasource": {
             "type": "prometheus",
             "uid": "rkmmp-prom"

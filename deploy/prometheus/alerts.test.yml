@@ -1,0 +1,29 @@
+rule_files:
+  - alerts.yml
+evaluation_interval: 15s
+tests:
+  - interval: 15s
+    input_series:
+      - series: 'up{job="rkmmp_worker"}'
+        values: '1 0x11 1x6'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="RKMMPProcessUnavailable",alertstate="pending"}'
+        eval_time: 30s
+        exp_samples:
+          - labels: 'ALERTS{alertname="RKMMPProcessUnavailable",alertstate="pending",job="rkmmp_worker"}'
+            value: 1
+    alert_rule_test:
+      - eval_time: 0s
+        alertname: RKMMPProcessUnavailable
+        exp_alerts: []
+      - eval_time: 30s
+        alertname: RKMMPProcessUnavailable
+        exp_alerts: []
+      - eval_time: 2m15s
+        alertname: RKMMPProcessUnavailable
+        exp_alerts:
+          - exp_labels:
+              job: rkmmp_worker
+      - eval_time: 3m30s
+        alertname: RKMMPProcessUnavailable
+        exp_alerts: []

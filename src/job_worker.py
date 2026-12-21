@@ -12,7 +12,7 @@ from time import monotonic
 from uuid import uuid4
 
 from config import Settings
-from src.access import Accounts, Denied
+from src.access import Accounts, Denied, private_path
 from src.audio_checkpoint import Execution, checksum
 from src.audio_jobs import AudioQueue, JobRejected, LeaseLost
 from src.health import readiness, queue_metrics
@@ -135,6 +135,15 @@ def main():
     for name in ("SIGINT","SIGTERM","SIGBREAK"):
         if hasattr(signal,name):
             signal.signal(getattr(signal,name),lambda *_:stop.set())
+    if value := os.environ.get("RKMMP_WORKER_STOP_FILE"):
+        marker = private_path(Path(value))
+
+        def wait_for_stop():
+            while not stop.wait(.25):
+                if marker.is_file():
+                    stop.set()
+
+        Thread(target=wait_for_stop, name="worker-stop", daemon=True).start()
     start_metrics_server(metrics=(lambda:queue_metrics(queue)) if args.export_queue else None,
                          health=lambda:readiness("worker",queue))
     Worker(queue,stop=stop,cpu_only=args.cpu_only).serve(args.once)

@@ -25,3 +25,6 @@ groups:
       - alert: RKMMPOperationTimeouts
         expr: sum(increase(rkmmp_timeouts_total[10m])) >= 5
         for: 3m
+      - alert: RKMMPPersistentAudioFailures
+        expr: sum(increase(rkmmp_queue_events_total{status="failed"}[10m])) >= 3
+        for: 3m

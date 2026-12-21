@@ -1,0 +1,363 @@
+"""Native single-host supervisor. Only its retained child handles can be stopped."""
+import argparse
+from contextlib import ExitStack
+import ctypes
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import sys
+from time import monotonic, sleep
+import tomllib
+from urllib.request import build_opener, ProxyHandler
+from uuid import uuid4
+
+from src.access import Accounts, issuer_url, private_path, private_root
+from src.audio_checkpoint import process_lock, write_atomic
+from src.audio_jobs import AudioQueue
+from src.audio_processor import ffmpeg_path
+
+ROOT = Path(__file__).resolve().parents[1]
+PORTS = dict(audio=8501, rag=8502, audio_metrics=9464, rag_metrics=9465, worker=9466,
+             prometheus=9090, grafana=3000)
+CLIENT = build_opener(ProxyHandler({}))
+
+
+def fingerprint(pid):
+    """Match the process ID and kernel creation timestamp, even after PID reuse."""
+    if type(pid) is not int or pid < 1:
+        return None
+    if os.name != "nt":
+        try:
+            return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+        except (OSError, IndexError):
+            return None
+    from ctypes import wintypes
+
+    api = ctypes.WinDLL("kernel32", use_last_error=True)
+    api.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    api.OpenProcess.restype = wintypes.HANDLE
+    api.CloseHandle.argtypes = [wintypes.HANDLE]
+    times = [wintypes.FILETIME() for _ in range(4)]
+    api.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+    handle = api.OpenProcess(0x1000, False, pid)
+    if not handle:
+        return None
+    try:
+        if api.GetProcessTimes(handle, *(ctypes.byref(item) for item in times)):
+            return str((times[0].dwHighDateTime << 32) + times[0].dwLowDateTime)
+        return None
+    finally:
+        api.CloseHandle(handle)
+
+
+def read_state(runtime):
+    try:
+        item = json.loads(private_path(runtime / "state.json").read_text(encoding="utf-8"))
+        return item if type(item) is dict else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def active(record):
+    identity = record.get("created")
+    return bool(identity and fingerprint(record.get("pid")) == identity)
+
+
+def endpoint(port, path):
+    with CLIENT.open(f"http://127.0.0.1:{port}{path}", timeout=1.5) as response:
+        return response.read(64 * 1024)
+
+
+def reachable(port, path):
+    try:
+        return bool(endpoint(port, path))
+    except OSError:
+        return False
+
+
+def require_ports(ports):
+    for name, port in ports.items():
+        try:
+            with socket.socket() as check:
+                if os.name == "nt":
+                    check.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                check.bind(("127.0.0.1", port))
+        except OSError:
+            raise RuntimeError(f"Port {port} for {name} is unavailable") from None
+
+
+def local_disk(runtime):
+    if os.name == "nt" and shutil.disk_usage("C:/").free < 5 * 1024**3:
+        raise RuntimeError("System disk reserve is below 5 GiB")
+    if shutil.disk_usage(runtime).free < 2 * 1024**3:
+        raise RuntimeError("Runtime disk reserve is below 2 GiB")
+
+
+def check_secrets(path, port):
+    if path is None:
+        raise RuntimeError("Supply the OIDC TOML for each application")
+    path = private_path(path.absolute())
+    if path.is_relative_to(ROOT):
+        raise RuntimeError("Use OIDC configuration outside the repository")
+    with path.open("rb") as source:
+        auth = tomllib.load(source).get("auth", {})
+    redirect = auth.get("redirect_uri")
+    from urllib.parse import urlsplit
+    if (not issuer_url(redirect) or not urlsplit(redirect).path.endswith("/oauth2callback")
+            or not issuer_url(auth.get("server_metadata_url"))
+            or len(auth.get("cookie_secret", "")) < 32 or auth.get("expose_tokens")
+            or auth.get("client_kwargs") or not auth.get("client_id") or not auth.get("client_secret")):
+        raise RuntimeError(f"OIDC configuration for application port {port} is incomplete")
+    return path, urlsplit(redirect).hostname
+
+
+def prepare_apps(args, runtime, ports):
+    if args.profile == "monitoring":
+        return []
+    import streamlit
+    if streamlit.__version__ != "1.67.0":
+        raise RuntimeError("Install the declared Streamlit version")
+    demo = args.profile == "demo"
+    if demo:
+        if args.auth_root is not None:
+            raise RuntimeError("Demo always uses its own synthetic root")
+        home = runtime / "demo-accounts"
+        accounts = Accounts(home, initialize=True)
+        with accounts.connection() as db:
+            empty = db.execute("SELECT COUNT(*) FROM users").fetchone() == (0,)
+        if empty:
+            accounts.bootstrap("https://demo.invalid", "synthetic-operator")
+        AudioQueue(accounts).initialize()
+        configs = dict(audio=None, rag=None)
+    else:
+        import authlib
+        if not authlib.__version__:
+            raise RuntimeError("Authlib is unavailable")
+        if args.auth_root is None or not issuer_url(os.getenv("RKMMP_OIDC_ISSUER")):
+            raise RuntimeError("Set the private account root and HTTPS OIDC issuer")
+        home = private_root(args.auth_root.absolute())
+        if home.is_relative_to(runtime) or runtime.is_relative_to(home):
+            raise RuntimeError("Use disjoint private and runtime directories")
+        AudioQueue(Accounts(home)).ready()
+        audio, audio_host = check_secrets(args.audio_secrets, ports["audio"])
+        rag, rag_host = check_secrets(args.rag_secrets, ports["rag"])
+        if audio_host == rag_host:
+            raise RuntimeError("Use distinct callback hostnames to isolate the two identity cookies")
+        configs = dict(audio=audio, rag=rag)
+    ffmpeg_path()
+    env = dict(RKMMP_AUTH_ROOT=str(home), RKMMP_AUTH_MODE="demo" if demo else "oidc",
+               RKMMP_METRICS_INTERNAL="0", STREAMLIT_BROWSER_GATHER_USAGE_STATS="false",
+               RKMMP_LOG_DIR=str(runtime / "logs"))
+    if demo:
+        env.update(DEEPSEEK_API_KEY="", RKMMP_RAG_PROVIDER="local", HF_HUB_OFFLINE="1",
+                   TRANSFORMERS_OFFLINE="1", HF_HUB_DISABLE_IMPLICIT_TOKEN="1")
+    entries = []
+    worker = [sys.executable, "-B", "-m", "src.job_worker", "--export-queue"]
+    if args.cpu_only:
+        worker.append("--cpu-only")
+    entries.append(("worker", worker, env | {"RKMMP_METRICS_PORT": str(ports["worker"])},
+                    (ports["worker"], "/ready")))
+    for name in ("audio", "rag"):
+        command = [sys.executable, "-B", "-m", "src.web_service", name, "--server.address=127.0.0.1",
+                   f"--server.port={ports[name]}", "--server.headless=true"]
+        secrets_file = configs[name]
+        if secrets_file is not None:
+            command.append(f"--secrets.files={secrets_file}")
+        entries.append((name, command, env | {"RKMMP_METRICS_PORT": str(ports[name + "_metrics"])},
+                        (ports[name], "/_stcore/health")))
+    return entries
+
+
+def publish(runtime, state):
+    # Unique paths avoid collisions with another command reading status.
+    pending = runtime / ("state-" + uuid4().hex + ".tmp")
+    pending.write_text(json.dumps(state), encoding="utf-8")
+    try:
+        for i in range(5):
+            try:
+                pending.replace(runtime / "state.json")
+                break
+            except PermissionError:
+                if i == 4:
+                    raise
+                sleep(.1)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
+class Managed:
+    def __init__(self, runtime, state, files):
+        self.runtime, self.state, self.files = runtime, state, files
+        self.children = {}
+        self.flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+    def launch(self, name, command, variables, check, cwd=None):
+        output = self.files.enter_context((self.runtime / "logs" / (name + ".log")).open("wb"))
+        env = dict(os.environ, TEMP=str(self.runtime / "tmp"), TMP=str(self.runtime / "tmp"),
+                   PYTHONDONTWRITEBYTECODE="1")
+        env.update(variables)
+        child = subprocess.Popen(command, cwd=cwd or ROOT, env=env, stdin=subprocess.DEVNULL,
+                                 stdout=output, stderr=subprocess.STDOUT, creationflags=self.flags)
+        self.children[name] = child
+        self.state["services"][name] = dict(pid=child.pid, created=fingerprint(child.pid),
+                                            port=check[0], probe=check[1])
+        publish(self.runtime, self.state)
+        limit = monotonic() + 35
+        while monotonic() < limit and child.poll() is None:
+            if reachable(*check):
+                return
+            sleep(.25)
+        raise RuntimeError(f"{name} did not become ready; see its local log")
+
+    def stop(self, names=None):
+        names = list(reversed(tuple(self.children))) if names is None else names
+        for name in names:
+            child = self.children.get(name)
+            if child is None or child.poll() is not None:
+                continue
+            if name == "worker":
+                write_atomic(self.runtime / (self.state["token"] + ".worker-stop"), b"stop")
+                try:
+                    child.wait(10)
+                except subprocess.TimeoutExpired:
+                    pass
+            if child.poll() is None:
+                child.terminate()
+            try:
+                child.wait(6)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait(5)
+
+
+def supervise(args, runtime, token):
+    from src.windows_monitoring import monitor_services
+    with process_lock(runtime / "supervisor.lock"), ExitStack() as files:
+        state = dict(pid=os.getpid(), created=fingerprint(os.getpid()), token=token,
+                     phase="starting", profile=args.profile, services={}, warnings=[])
+        if not state["created"]:
+            raise RuntimeError("Unable to identify supervisor process")
+        publish(runtime, state)
+        managed = Managed(runtime, state, files)
+        request = runtime / (token + ".stop")
+        try:
+            local_disk(runtime)
+            for name in ("logs", "tmp"):
+                private_path(runtime / name).mkdir(exist_ok=True)
+            ports = {name: port + args.offset for name, port in PORTS.items()}
+            if not all(1024 <= value <= 65535 for value in ports.values()):
+                raise RuntimeError("Invalid port offset")
+            apps = prepare_apps(args, runtime, ports)
+            if apps:
+                require_ports({n:p for n,p in ports.items() if n not in {"prometheus","grafana"}})
+            for name, command, env, check in apps:
+                if name == "worker":
+                    env["RKMMP_WORKER_STOP_FILE"] = str(runtime / (token + ".worker-stop"))
+                managed.launch(name, command, env, check)
+            if args.profile in {"full", "monitoring"} or args.with_monitoring:
+                for name in ("prometheus", "grafana"):
+                    try:
+                        require_ports({name: ports[name]})
+                        monitor = monitor_services(args.monitoring_root, runtime, ports, name)
+                        managed.launch(*monitor)
+                    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                        state["warnings"].append(f"{name}: {type(error).__name__}; see local configuration/log")
+                        managed.stop([name])
+            if not any(child.poll() is None for child in managed.children.values()):
+                raise RuntimeError("No requested component could start")
+            state["phase"] = "ready"
+            publish(runtime, state)
+            while not request.is_file():
+                if not any(child.poll() is None for child in managed.children.values()):
+                    break
+                sleep(.5)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            state["phase"], state["error"] = "failed", str(error) if isinstance(error,RuntimeError) else type(error).__name__
+        finally:
+            managed.stop()
+            if state["phase"] != "failed":
+                state["phase"] = "stopped"
+            publish(runtime, state)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("start","status","stop","supervise"))
+    parser.add_argument("--runtime", required=True, type=Path)
+    parser.add_argument("--profile", default="demo", choices=("apps","monitoring","demo","full"))
+    parser.add_argument("--auth-root", type=Path)
+    parser.add_argument("--audio-secrets", type=Path)
+    parser.add_argument("--rag-secrets", type=Path)
+    parser.add_argument("--monitoring-root", type=Path)
+    parser.add_argument("--offset", type=int, default=0)
+    parser.add_argument("--with-monitoring", action="store_true")
+    parser.add_argument("--cpu-only", action="store_true")
+    parser.add_argument("--token", default="", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    runtime = private_root(args.runtime.absolute())
+    runtime.mkdir(parents=True, mode=0o700, exist_ok=True)
+    if args.action == "supervise":
+        from src.access import ID
+        if not ID.fullmatch(args.token):
+            parser.error("Invalid run token")
+        supervise(args, runtime, args.token)
+        return
+    state = read_state(runtime)
+    if args.action == "status":
+        report = {"phase": state.get("phase","stopped"), "supervisor_active": active(state),
+                  "warnings": state.get("warnings",[]), "error":state.get("error"), "services":{}}
+        for name, item in state.get("services",{}).items():
+            owned = active(item)
+            report["services"][name] = dict(active=owned, ready=bool(owned and reachable(item["port"],item["probe"])))
+        print(json.dumps(report))
+        return
+    if args.action == "stop":
+        if active(state):
+            from src.access import ID
+            if not ID.fullmatch(state["token"]):
+                raise RuntimeError("Invalid recorded run token")
+            request = private_path(runtime / (state["token"] + ".stop"))
+            request.touch(exist_ok=True)
+            limit = monotonic()+60
+            while active(state) and monotonic()<limit:
+                sleep(.25)
+            if active(state):
+                raise RuntimeError("Supervisor is still stopping; no unrelated process was signalled")
+        print("Stopped")
+        return
+    if active(state):
+        print("Already running")
+        return
+    local_disk(runtime)
+    token=uuid4().hex
+    # Hold a launch lock across spawn so two callers cannot both create a supervisor.
+    with process_lock(runtime / "launch.lock"):
+        if active(read_state(runtime)):
+            print("Already running")
+            return
+        command=[sys.executable,"-B","-m","src.windows_stand","supervise",*sys.argv[2:],"--token",token]
+        with (runtime/"supervisor.log").open("wb") as out:
+            subprocess.Popen(command,cwd=ROOT,stdout=out,stderr=subprocess.STDOUT,stdin=subprocess.DEVNULL,
+                             creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+        until=monotonic()+210
+        while monotonic()<until:
+            observed=read_state(runtime)
+            if observed.get("token")==token:
+                if observed["phase"]=="ready":
+                    print("Started")
+                    return
+                if observed["phase"]=="failed":
+                    raise RuntimeError(observed.get("error","Startup failed"))
+            sleep(.25)
+        raise RuntimeError("Startup has not completed; use status to inspect")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError,ValueError,RuntimeError) as error:
+        print(str(error) if isinstance(error,RuntimeError) else type(error).__name__,file=sys.stderr)
+        raise SystemExit(1) from None

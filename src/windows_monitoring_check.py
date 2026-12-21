@@ -1,0 +1,95 @@
+﻿"""Read-only validation of the native monitoring stack on loopback."""
+import argparse
+from base64 import b64encode
+import json
+from pathlib import Path
+import re
+import subprocess
+from time import monotonic, sleep
+from urllib.parse import urlencode
+from urllib.request import build_opener, ProxyHandler, Request
+
+from src.access import private_path, private_root
+from src.windows_monitoring import ROOT, installed
+from src.windows_stand import active, read_state
+
+CLIENT=build_opener(ProxyHandler({}))
+
+
+def request(port,path,auth=None):
+    if not isinstance(port,int) or not 1<=port<=65535 or not path.startswith("/"):
+        raise ValueError("Invalid local verification target")
+    headers={"Authorization":auth} if auth else {}
+    with CLIENT.open(Request(f"http://127.0.0.1:{port}"+path,headers=headers),timeout=4) as response:
+        return response.read(2*1024**2)
+
+
+def current(select,port):
+    data=json.loads(request(port,"/api/v1/query?"+urlencode({"query":select})))
+    if data["status"]!="success":
+        raise RuntimeError("PromQL query failed")
+    return data["data"]["result"]
+
+
+def check_prometheus(runtime,state,port):
+    worker=state["services"].get("worker")
+    until=monotonic()+70
+    while monotonic()<until:
+        up=current('up{job=~"rkmmp_audio|rkmmp_rag|rkmmp_worker"}',port)
+        if up and all(float(entry["value"][1])==1 for entry in up):
+            if not worker or not active(worker):
+                return {"up":len(up),"queue_metric_verified":False}
+            payload=request(worker["port"],"/metrics").decode("utf-8")
+            found=re.search(r'^rkmmp_queue_events_total\{status="completed"\} ([0-9]+)$',payload,re.M)
+            scraped=current('rkmmp_queue_events_total{status="completed"}',port)
+            if found and len(scraped)==1 and float(scraped[0]["value"][1])==int(found[1]):
+                return {"up":len(up),"queue_metric_verified":True,"queue_completed":int(found[1])}
+        sleep(3)
+    raise RuntimeError("Timed out waiting for scrape and matching values")
+
+
+def check_grafana(runtime,port):
+    # The bootstrap credential exists only in the ACL-protected native runtime directory.
+    password=private_path(runtime/"grafana"/"private"/"bootstrap").read_bytes().strip()
+    auth="Basic "+b64encode(b"admin:"+password).decode("ascii")
+    source=json.loads(request(port,"/api/datasources/uid/rkmmp-prom",auth))
+    if source.get("type")!="prometheus" or not source.get("url","").startswith("http://127.0.0.1:"):
+        raise ValueError("Provisioned datasource mismatch")
+    files=list((ROOT/"deploy/grafana/dashboards").glob("*.json"))
+    for file in files:
+        local=json.loads(file.read_text(encoding="utf-8"))
+        remote=json.loads(request(port,"/api/dashboards/uid/"+local["uid"],auth))
+        if remote["dashboard"]["title"]!=local["title"] or len(remote["dashboard"]["panels"])!=len(local["panels"]):
+            raise ValueError("Provisioned dashboard mismatch")
+    proxy=json.loads(request(port,"/api/datasources/proxy/uid/rkmmp-prom/api/v1/query?query=up",auth))
+    assert proxy["status"]=="success" and proxy["data"]["result"], "No datasource data"
+    return {"datasource":True,"dashboards":len(files),"proxy_query":True}
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--runtime",required=True,type=Path)
+    parser.add_argument("--monitoring-root",required=True,type=Path)
+    args=parser.parse_args()
+    runtime=private_root(args.runtime.absolute())
+    state=read_state(runtime)
+    try:
+        if not active(state):
+            raise RuntimeError("Start this native runtime first")
+        prom=state["services"].get("prometheus",{})
+        grafana=state["services"].get("grafana",{})
+        if not active(prom) or not active(grafana):
+            raise RuntimeError("Both native monitoring processes are required")
+        tool=installed(private_root(args.monitoring_root.absolute()),"prometheus")["promtool"]
+        folder=ROOT/"deploy/prometheus"
+        subprocess.run([str(tool),"test","rules","alerts.test.yml"],cwd=folder,
+                       capture_output=True,check=True,timeout=45)
+        result={"alert_rule_test":True,"prometheus":check_prometheus(runtime,state,prom["port"]),
+                "grafana":check_grafana(runtime,grafana["port"])}
+    except (OSError,ValueError,RuntimeError,KeyError,subprocess.SubprocessError) as error:
+        parser.exit(1,f"Monitoring verification incomplete ({type(error).__name__}). Check local state and logs.\n")
+    print(json.dumps(result))
+
+
+if __name__=="__main__":
+    main()
