@@ -111,3 +111,48 @@ def test_grafana_private_folder_reopens_without_reapplying_acl(tmp_path):
     (root / "fixture").write_text("synthetic", encoding="ascii")
     assert monitoring.writable_private_folder(root) == root
     assert (root / "fixture").read_text(encoding="ascii") == "synthetic"
+
+
+def test_grafana_prepares_external_data_paths_before_first_start(tmp_path, monkeypatch):
+    executable = tmp_path / "verified" / "bin" / "grafana.exe"
+
+    def create_private_folder(folder):
+        folder.mkdir(exist_ok=True)
+        return folder
+
+    monkeypatch.setattr(monitoring, "installed", lambda *_: {"grafana": executable})
+    monkeypatch.setattr(monitoring, "writable_private_folder", create_private_folder)
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    _, _, env, _, _ = monitoring.monitor_services(tmp_path / "distribution", runtime,
+                                                   stand.PORTS, "grafana")
+    for folder in ("DATA", "LOGS", "PLUGINS", "PROVISIONING"):
+        assert (runtime / "grafana" / folder.lower()).is_dir()
+        assert env["GF_PATHS_" + folder] == str(runtime / "grafana" / folder.lower())
+
+
+def test_shutdown_marker_prevents_a_launch(tmp_path, monkeypatch):
+    from contextlib import ExitStack
+
+    (tmp_path / "fixture.stop").touch()
+    monkeypatch.setattr(stand.subprocess, "Popen", lambda *_a, **_kw: pytest.fail("launched after stop"))
+    with ExitStack() as stack:
+        managed = stand.Managed(tmp_path, {"token": "fixture"}, stack)
+        with pytest.raises(InterruptedError, match="Startup stopped"):
+            managed.launch("grafana", [], {}, (3000, "/api/health"))
+
+
+def test_monitoring_requires_five_consecutive_up_scrapes_per_target():
+    from src.windows_monitoring_check import stable_targets
+
+    history = [{"metric": {"job": f"rkmmp_{name}"}, "values": [[i * 15, "1"] for i in range(5)]}
+               for name in ("audio", "rag", "worker")]
+    assert stable_targets(history)
+    assert stable_targets(history, now=65)
+    assert not stable_targets(history, now=90)
+    assert not stable_targets(history[:2] + history[:1])
+    history[0]["values"][1][1] = "0"
+    assert not stable_targets(history)
+    history[0]["values"][1][1] = "1"
+    history[0]["values"][-1][0] += 15
+    assert not stable_targets(history)

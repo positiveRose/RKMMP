@@ -238,6 +238,8 @@ def monitor_services(monitoring, runtime, ports, name):
                    f"--web.listen-address=127.0.0.1:{ports[name]}",f"--storage.tsdb.path={home/'tsdb'}"]
         return name,command,{},(ports[name],"/-/ready"),home
 
+    for folder in ("data", "logs", "plugins"):
+        private_path(home / folder).mkdir(exist_ok=True)
     private=writable_private_folder(home/"private")
     password=private_path(private/"bootstrap")
     if not password.exists():

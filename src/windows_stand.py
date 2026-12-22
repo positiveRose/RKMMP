@@ -24,6 +24,9 @@ ROOT = Path(__file__).resolve().parents[1]
 PORTS = dict(audio=8501, rag=8502, audio_metrics=9464, rag_metrics=9465, worker=9466,
              prometheus=9090, grafana=3000)
 CLIENT = build_opener(ProxyHandler({}))
+SERVICE_READY_SECONDS = 35
+GRAFANA_READY_SECONDS = 180
+GROUP_READY_SECONDS = 4 * SERVICE_READY_SECONDS + GRAFANA_READY_SECONDS + 40
 
 
 def fingerprint(pid):
@@ -262,6 +265,9 @@ class Managed:
         self.flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
     def launch(self, name, command, variables, check, cwd=None):
+        stop = self.runtime / (self.state["token"] + ".stop")
+        if stop.is_file():
+            raise InterruptedError("Startup stopped")
         output = self.files.enter_context((self.runtime / "logs" / (name + ".log")).open("wb"))
         env = dict(os.environ, TEMP=str(self.runtime / "tmp"), TMP=str(self.runtime / "tmp"),
                    PYTHONDONTWRITEBYTECODE="1")
@@ -277,8 +283,11 @@ class Managed:
         self.state["services"][name] = dict(pid=child.pid, created=fingerprint(child.pid),
                                             port=check[0], probe=check[1])
         publish(self.runtime, self.state)
-        limit = monotonic() + 35
+        # A fresh Grafana database runs many synchronous migrations before /api/health is served.
+        limit = monotonic() + (GRAFANA_READY_SECONDS if name == "grafana" else SERVICE_READY_SECONDS)
         while monotonic() < limit and child.poll() is None:
+            if stop.is_file():
+                raise InterruptedError("Startup stopped")
             if reachable(*check):
                 return
             sleep(.25)
@@ -344,6 +353,8 @@ def supervise(args, runtime, token):
                         require_ports({name: ports[name]})
                         monitor = monitor_services(args.monitoring_root, runtime, ports, name)
                         managed.launch(*monitor)
+                    except InterruptedError:
+                        raise
                     except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
                         reason=str(error) if isinstance(error,RuntimeError) else type(error).__name__
                         state["warnings"].append(f"{name}: {reason}; see local configuration/log")
@@ -356,6 +367,8 @@ def supervise(args, runtime, token):
                 if not any(child.poll() is None for child in managed.children.values()):
                     break
                 sleep(.5)
+        except InterruptedError:
+            pass
         except (OSError, ValueError, RuntimeError, ImportError, sqlite3.Error, subprocess.SubprocessError) as error:
             state["phase"], state["error"] = "failed", str(error) if isinstance(error,RuntimeError) else type(error).__name__
         finally:
@@ -428,7 +441,7 @@ def main():
         with (runtime/"supervisor.log").open("wb") as out:
             subprocess.Popen(command,cwd=ROOT,stdout=out,stderr=subprocess.STDOUT,stdin=subprocess.DEVNULL,
                              creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
-        until=monotonic()+210
+        until=monotonic()+GROUP_READY_SECONDS
         while monotonic()<until:
             observed=read_state(runtime)
             if observed.get("token")==token:
@@ -437,6 +450,8 @@ def main():
                     return
                 if observed["phase"]=="failed":
                     raise RuntimeError(observed.get("error","Startup failed"))
+                if observed["phase"]=="stopped":
+                    raise RuntimeError("Startup stopped")
             sleep(.25)
         raise RuntimeError("Startup has not completed; use status to inspect")
 

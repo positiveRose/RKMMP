@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
-from time import monotonic, sleep
+from time import monotonic, sleep, time
 from urllib.parse import urlencode
 from urllib.request import build_opener, ProxyHandler, Request
 
@@ -31,20 +31,35 @@ def current(select,port):
     return data["data"]["result"]
 
 
+def stable_targets(history, *, required=5, interval=15, now=None):
+    expected = {"rkmmp_audio", "rkmmp_rag", "rkmmp_worker"}
+    if len(history) != len(expected) or {row["metric"].get("job") for row in history} != expected:
+        return False
+    for row in history:
+        tail = row["values"][-required:]
+        if len(tail) != required or any(float(value) != 1 for _, value in tail):
+            return False
+        if now is not None and not 0 <= now - tail[-1][0] <= 1.5 * interval:
+            return False
+        if any(not 0 < newer[0] - older[0] <= 1.5 * interval for older, newer in zip(tail, tail[1:])):
+            return False
+    return True
+
+
 def check_prometheus(runtime,state,port):
     worker=state["services"].get("worker")
-    until=monotonic()+70
+    until=monotonic()+110
     while monotonic()<until:
-        up=current('up{job=~"rkmmp_audio|rkmmp_rag|rkmmp_worker"}',port)
-        if ({entry["metric"].get("job") for entry in up} == {"rkmmp_audio", "rkmmp_rag", "rkmmp_worker"}
-                and all(float(entry["value"][1]) == 1 for entry in up)):
+        up=current('up{job=~"rkmmp_audio|rkmmp_rag|rkmmp_worker"}[2m]',port)
+        if stable_targets(up, now=time()):
+            summary = {"up": len(up), "consecutive_scrapes": 5}
             if not worker or not active(worker):
-                return {"up":len(up),"queue_metric_verified":False}
+                return summary | {"queue_metric_verified": False}
             payload=request(worker["port"],"/metrics").decode("utf-8")
             found=re.search(r'^rkmmp_queue_events_total\{status="completed"\} ([0-9]+)$',payload,re.M)
             scraped=current('rkmmp_queue_events_total{status="completed"}',port)
             if found and len(scraped)==1 and float(scraped[0]["value"][1])==int(found[1]):
-                return {"up":len(up),"queue_metric_verified":True,"queue_completed":int(found[1])}
+                return summary | {"queue_metric_verified": True, "queue_completed": int(found[1])}
         sleep(3)
     raise RuntimeError("Timed out waiting for scrape and matching values")
 
