@@ -35,7 +35,7 @@ def subjects(ui_auth):
 
 
 def view(entry="rag_app.py"):
-    return AppTest.from_file(ROOT / entry).run(timeout=30)
+    return AppTest.from_file(ROOT / entry, default_timeout=30).run()
 
 
 def next_widget(widgets, label):

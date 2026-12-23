@@ -3,5 +3,6 @@ torch==2.11.0
 numpy==2.5.4
 python-dotenv==1.2.4
 huggingface-hub==2.4.0
+filelock>=4.3.0,<5
 safetensors==0.8.0
 transformers==5.25.1
