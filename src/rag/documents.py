@@ -49,7 +49,13 @@ class Document:
 
 def safe_name(name):
     leaf = PurePosixPath(name.replace("\\", "/")).name
-    return re.sub(r"[\x00-\x1f\x7f]", "", leaf)[:240] or "document"
+    clean = re.sub(r"[\x00-\x1f\x7f]", "", leaf)
+    if len(clean) <= 240:
+        return clean or "document"
+    suffix = PurePosixPath(clean).suffix
+    if 0 < len(suffix) <= 16:
+        return clean[:240 - len(suffix)] + suffix
+    return clean[:240]
 
 
 def assemble(name, raw, rows, document_id=None, source=None, metadata=None):

@@ -37,6 +37,16 @@ def transcript():
     return Dialogue("sample.wav","ru",2,"test",{"S0":"S0"},[AlignedSegment(0,1,"S0","синтетика")])
 
 
+def test_queue_accepts_long_unicode_filename_with_supported_extension(queue):
+    q, identity, _ = queue
+    user = identity("alpha")
+    key = q.submit(user, "Запись тестового совещания! " * 12 + ".wav", b"fixture", Settings())
+    job = q.get(user, key)
+    assert len(job.source_name) == 240
+    assert job.source_name.endswith(".wav")
+    assert job.suffix == ".wav"
+
+
 def test_atomic_claim_each_job_once_and_owner_scope(queue):
     q,identity,_=queue
     first=input_job(q,identity("alpha"))

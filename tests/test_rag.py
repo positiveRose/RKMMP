@@ -19,6 +19,14 @@ def text(raw, doc_id=None):
     return load_document("../demo.txt", raw.encode(), doc_id)
 
 
+def test_load_preserves_extension_of_long_unicode_filename():
+    name = "План совещания № 1! " * 18 + ".txt"
+    doc = load_document(name, b"synthetic meeting")
+    assert len(doc.name) == 240
+    assert doc.name.endswith(".txt")
+    assert doc.text == "synthetic meeting"
+
+
 def test_load_txt_docx_and_dialogue():
     from docx import Document
 
