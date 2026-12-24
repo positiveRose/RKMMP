@@ -164,6 +164,32 @@ def test_grafana_health_requires_ready_database(monkeypatch):
         assert stand.reachable(3000, "/api/health") is ready
 
 
+@pytest.mark.parametrize("progress,ready_at,expected", [(False, 195, False), (True, 195, True),
+                                                        (True, 320, False)])
+def test_grafana_wait_is_bounded_by_current_migrations(tmp_path, monkeypatch, progress, ready_at, expected):
+    from contextlib import ExitStack
+    from types import SimpleNamespace
+
+    (tmp_path / "logs").mkdir()
+    clock = [0]
+    monkeypatch.setattr(stand, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(stand, "sleep", lambda _: clock.__setitem__(0, clock[0] + 1))
+    monkeypatch.setattr(stand, "reachable", lambda *_: clock[0] >= ready_at)
+    monkeypatch.setattr(stand, "migration_progress", lambda _, offset: (offset + 1, progress))
+    monkeypatch.setattr(stand, "fingerprint", lambda _: "fixture")
+    monkeypatch.setattr(stand.subprocess, "Popen", lambda *_a, **_kw: SimpleNamespace(pid=1, poll=lambda: None))
+    with ExitStack() as stack:
+        managed = stand.Managed(tmp_path, {"token": "fixture", "services": {}}, stack)
+        args = ("grafana", [], {}, (3000, "/api/health"))
+        if expected:
+            managed.launch(*args)
+            assert clock[0] == ready_at
+        else:
+            with pytest.raises(RuntimeError, match="ready"):
+                managed.launch(*args)
+            assert clock[0] == (stand.GRAFANA_MAX_SECONDS if progress else stand.GRAFANA_READY_SECONDS)
+
+
 def test_monitoring_requires_five_consecutive_up_scrapes_per_target():
     from src.windows_monitoring_check import stable_targets
 

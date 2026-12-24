@@ -7,8 +7,9 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath($Path)
 $repo = [IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
-if ($root -notmatch '^D:\\.' -or $root -eq 'D:\AI_Project' -or
-    $root -eq $repo -or $root.StartsWith($repo + '\', [StringComparison]::OrdinalIgnoreCase)) {
+if ($root -notmatch '^D:\\.' -or $root -eq $repo -or
+    $repo.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase) -or
+    $root.StartsWith($repo + '\', [StringComparison]::OrdinalIgnoreCase)) {
     throw 'Choose a dedicated directory on D: outside the repository.'
 }
 $parent = [IO.DirectoryInfo]::new([IO.Path]::GetDirectoryName($root))
