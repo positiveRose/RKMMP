@@ -11,6 +11,7 @@ import logging
 from logging.handlers import RotatingFileHandler
 from math import isfinite
 import os
+import re
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -246,6 +247,8 @@ def _log_event(operation, stage, backend, status, failure, elapsed, directory):
 def correlation(identifier=None):
     """Reuse the operation ID across nested stages and an audio queue worker."""
     value = identifier or _context.get() or uuid4().hex
+    if not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{32}", value):
+        value = uuid4().hex
     token = _context.set(value)
     try:
         yield value

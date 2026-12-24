@@ -33,10 +33,13 @@ def run_stage(stage, audio, settings, work, warnings, *, runner=None, gpu_lock=N
         env = dict(os.environ, PYTHONIOENCODING='utf-8')
         if gpu_lock and device == "cuda":
             env["RKMMP_JOB_GPU_LOCK"] = str(gpu_lock)
-        run = runner or subprocess.run
         try:
             with observe("audio", stage=stage, device=device):
-                done = run(command, cwd=ROOT, env=env, capture_output=True, timeout=14400)
+                if runner is None:
+                    done = subprocess.run(command, cwd=ROOT, env=env, stdout=subprocess.DEVNULL,
+                                          stderr=subprocess.DEVNULL, timeout=14400)
+                else:
+                    done = runner(command, cwd=ROOT, env=env, timeout=14400)
                 if done.returncode != 0:
                     raise WorkerFailure(f'{stage}/{device}: процесс завершился с кодом {done.returncode}.')
                 try:

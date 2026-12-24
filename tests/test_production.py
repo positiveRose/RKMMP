@@ -335,3 +335,29 @@ def test_user_sessions_have_separate_document_catalogues(ui_auth, monkeypatch):
     assert not any("beta.txt" in item.value for item in first.text)
     assert any("beta.txt" in item.value for item in second.text)
     assert not any("alpha.txt" in item.value for item in second.text)
+
+
+def test_log_replaces_untrusted_correlation_with_opaque_id(registry, monkeypatch, tmp_path):
+    monkeypatch.setenv("RKMMP_LOG_DIR", str(tmp_path))
+    marker = "synthetic private question"
+    with telemetry.correlation(marker) as identifier, telemetry.observe("store"):
+        pass
+    telemetry._log_queue.join()
+    record = json.loads(next(tmp_path.glob("*.jsonl")).read_text(encoding="utf-8"))
+    assert marker not in json.dumps(record)
+    assert record["correlation_id"] == identifier and len(identifier) == 32
+    with telemetry.correlation(identifier) as nested:
+        assert nested == identifier
+
+
+def test_standalone_worker_discards_unused_diagnostics(tmp_path, monkeypatch):
+    from src.pipeline import WorkerFailure, run_stage
+
+    def simulate(command, **options):
+        assert options.get("stdout") == options.get("stderr") == subprocess.DEVNULL
+        assert not options.get("capture_output")
+        return subprocess.CompletedProcess(command, 1)
+
+    monkeypatch.setattr("src.pipeline.subprocess.run", simulate)
+    with pytest.raises(WorkerFailure):
+        run_stage("transcription", "fixture.wav", Settings(device="cpu"), tmp_path, [])

@@ -678,3 +678,23 @@ def test_streamlit_requires_consent_and_no_rerun_payment(tmp_path, monkeypatch, 
     assert any("Ёлкина" in e.value and "[S1]" in e.value for e in ui.text)
     click()
     assert calls == [URL]
+
+
+def test_ledger_rejects_invalid_counts_without_changing_reservations(tmp_path):
+    ledger = Ledger(tmp_path / "ledger.sqlite", Policy(2, Decimal("1"), Decimal("1"), Decimal("2")))
+    for counts in [(-1, 1), (1, -1), (True, 1), (1, 0), (1, 0.5)]:
+        with pytest.raises(ValueError):
+            ledger.reserve("invalid", *counts)
+    assert ledger.summary() == []
+    attempt, _ = ledger.reserve("valid", 10, 1)
+    with pytest.raises(ValueError):
+        ledger.finish(attempt, "error", "invalid", usage=(10, -1))
+    assert ledger.pending()[0]["id"] == attempt
+
+
+def test_unavailable_ledger_stops_before_transport(tmp_path):
+    client, ledger, requests = transport(tmp_path, [envelope(reply())])
+    ledger.path.mkdir()
+    with pytest.raises(sqlite3.Error):
+        client.complete(("system", "synthetic"), 32, lambda x: x, "test")
+    assert not requests

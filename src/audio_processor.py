@@ -42,9 +42,12 @@ def prepare_audio(source: Path, directory: Path, *, max_duration=None, runner=No
         command[5:5] = ["-protocol_whitelist", "file,pipe", "-format_whitelist",
                         "wav,mp3,mov,flac,matroska,webm"]
         command[-1:-1] = ["-t", str(max_duration + .125)]
-    run = runner or subprocess.run
     try:
-        done = run(command, capture_output=True, timeout=3600, check=False)
+        if runner is None:
+            done = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                  timeout=3600, check=False)
+        else:
+            done = runner(command, timeout=3600, check=False)
     except subprocess.TimeoutExpired as exc:
         target.unlink(missing_ok=True)
         raise RuntimeError('Превышено время преобразования FFmpeg (1 час).') from exc
