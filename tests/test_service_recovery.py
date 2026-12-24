@@ -90,6 +90,49 @@ def test_backup_recovers_owner_docs_versions_pending_jobs_and_checkpoint(ui_auth
         verify(backup_root)
 
 
+def test_restored_exports_and_search_stay_owner_scoped(ui_auth, tmp_path):
+    from src.document_export import export_documents
+    from src.job_worker import Worker
+    from src.models import AlignedSegment, Dialogue
+    from src.rag.search import SearchFilter
+    from src.workspaces import AudioWorkspace
+
+    accounts, identity, _ = ui_auth
+    owner = identity("alpha")
+    queue = AudioQueue(accounts)
+    queue.initialize()
+    job = queue.submit(owner, "meeting.wav", b"fixture", Settings(device="cpu"))
+    dialogue = Dialogue("meeting.wav", "ru", 2, "test", {"S0": "S0"},
+                        [AlignedSegment(0, 1, "S0", "Синтетический проект")])
+
+    def processor(*args, execution, output_dir, **kwargs):
+        execution.export(lambda: export_documents(dialogue, output_dir))
+
+    assert Worker(queue, processor=processor).run_one()
+    audio = AudioWorkspace(Access(accounts, owner))
+    payload = audio.read(job, "json")
+    rag = RagWorkspace(Access(accounts, owner))
+    doc, _ = rag.put("meeting.json", payload)
+    backup(accounts.root, tmp_path / "snapshot")
+    restore(tmp_path / "snapshot", tmp_path / "restored")
+    restored = type(accounts)(tmp_path / "restored")
+    access = Access(restored, owner)
+    assert access.principal().role == "USER"
+    assert AudioWorkspace(access).read(job, "json") == payload
+    search = RagWorkspace(access)
+    snapshot, hits = search.search("проект", "BM25", 5, SearchFilter())
+    assert [hit.chunk.document_id for hit in hits] == [doc.id]
+    for who in ("operator", "beta"):
+        foreign = Access(restored, identity(who))
+        with pytest.raises(Denied):
+            AudioWorkspace(foreign).read(job, "json")
+        assert not RagWorkspace(foreign).documents()
+    search.delete(doc.id, doc.version)
+    with pytest.raises(Denied):
+        search.verify(snapshot)
+    assert not search.search("проект", "BM25", 5, SearchFilter())[1]
+
+
 def test_durable_queue_scrape_and_readiness(ui_auth,monkeypatch):
     from src import observability
     from socket import socket

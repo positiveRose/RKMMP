@@ -17,11 +17,16 @@ __pycache__/
 *.db
 *.db-wal
 *.db-shm
+*.db-journal
 *.sqlite-wal
 *.sqlite-shm
+*.sqlite-journal
 *.sqlite3-wal
 *.sqlite3-shm
+*.sqlite3-journal
 *.log
+*.jsonl
+*.jsonl.[0-9]*
 *.pt
 *.pth
 *.onnx
@@ -56,6 +61,9 @@ dist/
 /temp/
 /.work-temp/
 /artifacts/
+/_local_reports/
+/_local_runtime/
+/monitoring/
 /github-release/
 *.bak
 *.backup
@@ -69,3 +77,5 @@ AGENTS.*.md
 *.zip
 *.pem
 *.key
+*.pfx
+*.p12
