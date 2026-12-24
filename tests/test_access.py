@@ -129,6 +129,17 @@ def test_login_is_explicit_logout_clears_state_and_provider_errors_are_redacted(
     assert not at.file_uploader
 
 
+def test_search_defaults_to_five_results(ui_auth, monkeypatch):
+    monkeypatch.delenv("RKMMP_RAG_E5", raising=False)
+    at = view()
+    slider = next_widget(at.slider, "Число результатов")
+    assert slider.value == 5
+    slider.set_value(10)
+    next_widget(at.text_input, "Вопрос").input("ledger")
+    next_widget(at.button, "Найти").click().run()
+    assert next_widget(at.slider, "Число результатов").value == 10
+
+
 def test_revocation_and_identity_change_remove_rendered_search(ui_auth, monkeypatch):
     registry, identity, state = ui_auth
     monkeypatch.delenv("RKMMP_RAG_E5", raising=False)

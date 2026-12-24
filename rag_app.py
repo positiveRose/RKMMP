@@ -165,7 +165,7 @@ def app():
     with st.form("search"):
         query = st.text_input("Вопрос", max_chars=2000)
         method = st.selectbox("Метод поиска", ("BM25", "Dense", "Hybrid") if e5_path else ("BM25",))
-        top_k = st.slider("Число результатов", 1, 10, 10)
+        top_k = st.slider("Число результатов", 1, 10, 5)
         rebuild = st.checkbox("Переиндексировать E5 перед поиском", disabled=not e5_path)
         label = "DeepSeek" if provider_name == "deepseek" else "локальной моделью"
         ask = st.checkbox(f"Сгенерировать ответ {label}")
