@@ -2,6 +2,8 @@
 -r requirements-core.txt
 huggingface-hub==2.4.0
 filelock>=4.3.0,<5
+# Keep the 2025 PackageIndex fix while respecting PyTorch 2.11's upper bound.
+setuptools>=78.1.1,<82
 torch==2.11.0
 torchaudio==2.11.0
 pyannote.audio==4.0.7

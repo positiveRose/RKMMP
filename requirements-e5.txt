@@ -4,5 +4,7 @@ numpy==2.5.4
 python-dotenv==1.2.4
 huggingface-hub==2.4.0
 filelock>=4.3.0,<5
+# Keep the 2025 PackageIndex fix while respecting PyTorch 2.11's upper bound.
+setuptools>=78.1.1,<82
 safetensors==0.8.0
 transformers==5.25.1
