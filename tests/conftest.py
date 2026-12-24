@@ -2,12 +2,13 @@ from time import time
 
 import pytest
 
-from src import streamlit_auth
 from src.access import Access, Accounts, Identity
 
 
 @pytest.fixture
 def ui_auth(tmp_path, monkeypatch):
+    from src import streamlit_auth
+
     issuer = "https://issuer.example.invalid"
     registry = Accounts(tmp_path / "private", initialize=True)
 
