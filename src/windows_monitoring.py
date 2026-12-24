@@ -264,6 +264,14 @@ def monitor_services(monitoring, runtime, ports, name):
              GF_ANALYTICS_REPORTING_ENABLED="false",GF_ANALYTICS_CHECK_FOR_UPDATES="false",
              GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES="false",GF_PLUGINS_PREINSTALL_DISABLED="true",
              GF_PLUGINS_CHECK_FOR_UPDATES="false", GF_LOG_MODE="file")
+    # Keep the journal mode of existing installations. For new runtimes, WAL
+    # avoids a rollback journal cycle for each of the initial migrations.
+    wal = private_path(private / "sqlite-wal")
+    database = private_path(home / "data" / "grafana.db")
+    if not wal.exists() and not database.exists():
+        write_atomic(wal, b"1")
+    if wal.is_file():
+        env["GF_DATABASE_WAL"] = "true"
     return name,[str(binary),"server","--homepath",str(binary.parent.parent)],env,(ports[name],"/api/health"),home
 
 

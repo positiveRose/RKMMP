@@ -129,6 +129,16 @@ def test_grafana_prepares_external_data_paths_before_first_start(tmp_path, monke
     for folder in ("DATA", "LOGS", "PLUGINS", "PROVISIONING"):
         assert (runtime / "grafana" / folder.lower()).is_dir()
         assert env["GF_PATHS_" + folder] == str(runtime / "grafana" / folder.lower())
+    assert env["GF_DATABASE_WAL"] == "true"
+    (runtime / "grafana" / "data" / "grafana.db").touch()
+    assert monitoring.monitor_services(tmp_path / "distribution", runtime,
+                                      stand.PORTS, "grafana")[2]["GF_DATABASE_WAL"] == "true"
+
+    legacy = tmp_path / "legacy"
+    (legacy / "grafana" / "data").mkdir(parents=True)
+    (legacy / "grafana" / "data" / "grafana.db").touch()
+    assert "GF_DATABASE_WAL" not in monitoring.monitor_services(
+        tmp_path / "distribution", legacy, stand.PORTS, "grafana")[2]
 
 
 def test_shutdown_marker_prevents_a_launch(tmp_path, monkeypatch):
