@@ -22,6 +22,27 @@ $monitoring = 'D:/rkmmp-monitoring'
 
 Закреплены [Prometheus 3.13.7 LTS](https://prometheus.io/download/) и [Grafana OSS 13.4.0](https://grafana.com/grafana/download/13.4.0?edition=oss&platform=windows). Если управляемая среда блокирует соединение, выполните тот же скрипт из обычного PowerShell с разрешённым доступом к официальному источнику или передайте заранее проверенный архив. Пакеты и архивы остаются на внешнем диске.
 
+### Проверенный профиль GPU
+
+Для Windows AMD64 и Python 3.12 установите согласованные пакеты из официального индекса. Проверены RTX 5070 с драйвером 610.88 и CUDA 13.0. TorchAudio 2.11 поддерживает последующие версии PyTorch по [стабильному ABI](https://docs.pytorch.org/audio/stable/installation.html).
+
+~~~powershell
+& $python -m pip install torch==2.13.0 torchaudio==2.11.0 torchcodec==0.17.0 --index-url https://download.pytorch.org/whl/cu130
+& $python -m pip install -r requirements.txt -r requirements-oidc.txt -r requirements-e5.txt
+& $python -m pip check
+~~~
+
+CTranslate2 4.9.0 требует cuBLAS 12. В отдельном защищённом каталоге сохраните [официальный wheel PyTorch 2.11.0+cu128 для CPython 3.12 Windows AMD64](https://download.pytorch.org/whl/cu128/torch/). Выберите файл `torch-2.11.0+cu128-cp312-cp312-win_amd64.whl`. Скрипт проверит SHA-256 и извлечёт только три библиотеки CUDA 12. Установка старого PyTorch не требуется.
+
+~~~powershell
+$archive = Read-Host 'Путь к архиву CUDA 12.8'
+$cuda12 = Join-Path (Split-Path -Parent (Resolve-Path $python).Path) 'cuda12'
+& $python scripts/prepare-cuda12.py $archive $cuda12
+$env:RKMMP_CUDA12_BIN = $cuda12
+~~~
+
+При автоматическом выборе профиля добавьте путь `cuda12_bin` в JSON. При явном выборе Python установите `RKMMP_CUDA12_BIN` в текущей оболочке. Проверьте запуск обеих моделей на коротком аудио. Веса Community-1 требуют принятия условий доступа. Для чистого запуска без моделей подходит Demo.
+
 ## Запуск и остановка
 
 Создайте отдельный каталог для учётных записей и отдельный каталог runtime. Команда выполняется от имени оператора. При отдельной служебной учётной записи передайте её имя через `-ServiceAccount`. Оператор получает FullControl, служебная учётная запись — Modify. Не используйте широкие группы.
@@ -47,7 +68,16 @@ $acl.SetSecurityDescriptorSddlForm((Get-Content -LiteralPath $protectedBackup -R
 [IO.Directory]::SetAccessControl($path, $acl)
 ~~~
 
-Штатный запуск принимает путь к проверенной venv через `-Python` или переменную `RKMMP_PYTHON` текущего процесса. Чтобы откатить переход, остановите стенд прежним интерпретатором и укажите сохранённый путь к предыдущей venv. Не перемещайте venv между каталогами.
+Укажите `-Python`, задайте `RKMMP_PYTHON` или создайте защищённый файл профиля вне Git. Приоритет у явного аргумента, затем у переменной окружения. Без них используется `RKMMP_PROFILE` или соседний с репозиторием каталог `.rkmmp-profile/profile.json`. При отсутствии профиля запуск завершается с пояснением. Активированная сторонняя venv не подменяет выбранный Python.
+
+~~~powershell
+$profileRoot = Join-Path (Split-Path -Parent (Get-Location).Path) '.rkmmp-profile'
+./scripts/initialize-rkmmp-storage.ps1 -Path $profileRoot -Operator $operator
+$settings = @{ python = (Resolve-Path $python).Path }
+$settings | ConvertTo-Json | Set-Content (Join-Path $profileRoot 'profile.json') -Encoding UTF8
+~~~
+
+Профиль допускает дополнительные абсолютные пути `hf_home`, `e5` и `cuda12_bin`. Указывайте только проверенные каталоги оператора. Профиль хранит пути, секреты задаются отдельно. Для отката остановите стенд, выберите сохранённый интерпретатор через `-Python` и верните прежние пути к моделям. Не перемещайте venv между каталогами.
 
 ~~~powershell
 $runtime = 'D:/rkmmp-runtime'
@@ -84,7 +114,7 @@ $runtime = 'D:/rkmmp-runtime'
 
 Верификатор читает текущие ряды Prometheus, проверяет provisioned Grafana через API и запускает promtool для переходов правила. Для автоматической проверки Grafana он использует bootstrap собственного синтетического runtime. После смены пароля проверяйте Grafana через UI.
 
-Для проверки scrape верификатор ждёт пять свежих последовательных отсчётов `up=1` у каждого из экспортёров Audio, RAG и worker. При интервале 15 с на это нужно около минуты после первого успешного scrape. При первом запуске Grafana создаёт SQLite и запускает миграции. Супервизор даёт ей до 180 с и принимает команду остановки, пока ожидает готовность.
+Для проверки scrape верификатор ждёт пять свежих последовательных отсчётов `up=1` у каждого из экспортёров Audio, RAG и worker. При интервале 15 с на это нужно около минуты после первого успешного scrape. При первом запуске Grafana создаёт SQLite и запускает миграции. Для новых баз включён WAL. Супервизор ждёт до 180 с, продлевает ожидание при подтверждённых миграциях до предела 300 с и принимает команду остановки. Полную готовность проверяйте после запуска через validate-monitoring.ps1.
 
 - **Overview** показывает операции, ошибки, перцентили, активность и доступность.
 - **Speech** показывает длительность аудио, время стадий, RTF, очередь и состояния заданий.

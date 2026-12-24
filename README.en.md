@@ -41,7 +41,7 @@ flowchart LR
 
 ## Installation
 
-Use 64-bit Python 3.12. The commands below use PowerShell on Windows. The core dependencies are sufficient for BM25. Audio processing also needs FFmpeg, storage for model weights and temporary PCM, PyTorch and CTranslate2. The `imageio-ffmpeg` binary is used if a system FFmpeg is unavailable. GPU use requires compatible hardware, drivers and libraries for both ML backends. CPU is supported.
+Use 64-bit Python 3.12. The commands below use PowerShell on Windows. The core dependencies are sufficient for BM25. Audio processing also needs FFmpeg, storage for model weights and temporary PCM, PyTorch and CTranslate2. The `imageio-ffmpeg` binary is used if a system FFmpeg is unavailable. GPU use requires compatible hardware, drivers and libraries for both ML backends. See the [Windows setup](docs/windows.md) for the tested CUDA 13 profile and the separate CUDA 12 runtime used by CTranslate2. CPU is supported.
 
 From the cloned repository root:
 
@@ -55,14 +55,14 @@ Copy-Item .env.example .env
 To enable audio processing, install the additional dependencies. This example uses CPU wheels. For GPU use, select a compatible [PyTorch index](https://pytorch.org/get-started/locally/) and use `python doctor.py` to inspect both ML backends.
 
 ```powershell
-& $python -m pip install torch==2.11.0 torchaudio==2.11.0 --index-url https://download.pytorch.org/whl/cpu
+& $python -m pip install torch==2.13.0 torchaudio==2.11.0 torchcodec==0.17.0 --index-url https://download.pytorch.org/whl/cpu
 & $python -m pip install -r requirements.txt
 ```
 
 For Dense and Hybrid search, add E5 dependencies to the core environment. Skip the first command if the supported PyTorch version is already present.
 
 ```powershell
-& $python -m pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cpu
+& $python -m pip install torch==2.13.0 --index-url https://download.pytorch.org/whl/cpu
 & $python -m pip install -r requirements-e5.txt
 & .\.venv\Scripts\hf.exe download intfloat/multilingual-e5-small --revision fd1525a9fd15316a2d503bf26ab031a61d056e98
 ```
