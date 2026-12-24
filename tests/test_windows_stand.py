@@ -142,6 +142,28 @@ def test_shutdown_marker_prevents_a_launch(tmp_path, monkeypatch):
             managed.launch("grafana", [], {}, (3000, "/api/health"))
 
 
+def test_grafana_progress_excludes_previous_launch_and_incomplete_migration(tmp_path):
+    log = tmp_path / "grafana.log"
+    completed = b'logger=migrator t=now msg="Migration successfully executed"\n'
+    log.write_bytes(completed)
+    offset = log.stat().st_size
+    assert stand.migration_progress(log, offset) == (offset, False)
+    with log.open("ab") as stream:
+        stream.write(b'logger=migrator t=now msg="Executing migration"\n')
+    offset, progress = stand.migration_progress(log, offset)
+    assert not progress
+    with log.open("ab") as stream:
+        stream.write(completed)
+    assert stand.migration_progress(log, offset) == (log.stat().st_size, True)
+
+
+def test_grafana_health_requires_ready_database(monkeypatch):
+    for data, ready in [(b'{"database":"ok"}', True), (b'{"database":"error"}', False),
+                        (b'{}', False), (b'not-json', False)]:
+        monkeypatch.setattr(stand, "endpoint", lambda *_: data)
+        assert stand.reachable(3000, "/api/health") is ready
+
+
 def test_monitoring_requires_five_consecutive_up_scrapes_per_target():
     from src.windows_monitoring_check import stable_targets
 

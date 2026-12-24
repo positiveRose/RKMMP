@@ -24,6 +24,31 @@ $monitoring = 'D:/rkmmp-monitoring'
 
 ## Запуск и остановка
 
+Создайте отдельный каталог для учётных записей и отдельный каталог runtime. Команда выполняется от имени оператора. При отдельной служебной учётной записи передайте её имя через `-ServiceAccount`. Оператор получает FullControl, служебная учётная запись — Modify. Не используйте широкие группы.
+
+~~~powershell
+$operator = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+./scripts/initialize-rkmmp-storage.ps1 -Path 'D:/rkmmp-runtime' -Operator $operator
+./scripts/initialize-rkmmp-storage.ps1 -Path 'D:/rkmmp-accounts' -Operator $operator
+~~~
+
+Повторная команда сверяет владельца и DACL. При расхождении существующий каталог остаётся без изменений. Защищённый профиль сообщает о широких разрешениях корней в status. Это диагностика записей Allow, без вычисления эффективного доступа. Проверьте наследование дочерних файлов и доступ к родительскому каталогу. ACL не шифруют содержимое.
+
+Перед ручным изменением существующих разрешений сохраните владельца, состояние наследования и DACL в отдельном защищённом каталоге. Проверьте возврат на синтетической копии с тем же родителем. Для каталога в Windows PowerShell 5.1 используйте следующие операции. Для файла применяйте классы FileSecurity и IO.File.
+
+~~~powershell
+$access = [Security.AccessControl.AccessControlSections]::Access
+$original = Get-Acl -LiteralPath $path
+$sddl = $original.GetSecurityDescriptorSddlForm($access)
+Set-Content -LiteralPath $protectedBackup -Encoding UTF8 -Value $sddl
+# Restore only the DACL after checking the original owner and target.
+$acl = [Security.AccessControl.DirectorySecurity]::new()
+$acl.SetSecurityDescriptorSddlForm((Get-Content -LiteralPath $protectedBackup -Raw).Trim(), $access)
+[IO.Directory]::SetAccessControl($path, $acl)
+~~~
+
+Штатный запуск принимает путь к проверенной venv через `-Python` или переменную `RKMMP_PYTHON` текущего процесса. Чтобы откатить переход, остановите стенд прежним интерпретатором и укажите сохранённый путь к предыдущей venv. Не перемещайте venv между каталогами.
+
 ~~~powershell
 $runtime = 'D:/rkmmp-runtime'
 ./start-rkmmp.ps1 -Runtime $runtime -Python $python -Profile Demo -WithMonitoring -MonitoringRoot $monitoring
@@ -48,6 +73,8 @@ $runtime = 'D:/rkmmp-runtime'
 При выходе удаляется cookie текущего приложения. Уже открытая вкладка может сохранять свой действующий сеанс. Сервер при каждой операции повторно проверяет срок, актуальную роль и блокировку. [Настройка доступа](access.md) · [Семантика выхода Streamlit](https://docs.streamlit.io/develop/api-reference/user/st.logout)
 
 ## Мониторинг
+
+Готовность Grafana требует успешного HTTP-ответа с `database=ok`. Обычное ожидание ограничено 180 с. Если журнал текущего запуска подтверждает завершение миграций, супервизор допускает до 90 с после последней успешной миграции, но не более 300 с суммарно. При превышении срока проверьте status и журнал миграций. Остальные службы продолжают работу. Для повторного запуска используйте тот же runtime, чтобы сохранить базу.
 
 Супервизор создаёт конфигурации нативного запуска из проверенных шаблонов. Prometheus собирает ряды каждые 15 с и ограничивает retention 15 днями и 1 ГБ. Для WAL и compaction дополнительно требуется место. Grafana использует provisioned datasource и четыре дашборда. Случайный bootstrap хранится в файле Grafana private с ограниченными ACL. Используйте его однократно для первого локального входа под admin, затем смените пароль. Значение следует открывать только в доверенной локальной сессии оператора.
 

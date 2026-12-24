@@ -26,7 +26,10 @@ PORTS = dict(audio=8501, rag=8502, audio_metrics=9464, rag_metrics=9465, worker=
 CLIENT = build_opener(ProxyHandler({}))
 SERVICE_READY_SECONDS = 35
 GRAFANA_READY_SECONDS = 180
-GROUP_READY_SECONDS = 4 * SERVICE_READY_SECONDS + GRAFANA_READY_SECONDS + 40
+GRAFANA_MAX_SECONDS = 300
+# A completed migration can precede the HTTP listener by over a minute.
+GRAFANA_POST_MIGRATION_SECONDS = 90
+GROUP_READY_SECONDS = 4 * SERVICE_READY_SECONDS + GRAFANA_MAX_SECONDS + 40
 
 
 def fingerprint(pid):
@@ -80,9 +83,29 @@ def endpoint(port, path):
 
 def reachable(port, path):
     try:
-        return bool(endpoint(port, path))
-    except OSError:
+        body = endpoint(port, path)
+        if path == "/api/health":
+            response = json.loads(body)
+            return isinstance(response, dict) and response.get("database") == "ok"
+        return bool(body)
+    except (OSError, ValueError):
         return False
+
+
+def migration_progress(log, offset):
+    """Only count completed migrations written by this startup, never old log lines."""
+    try:
+        with log.open("rb") as stream:
+            end = stream.seek(0, os.SEEK_END)
+            if end <= offset:
+                return offset, False
+            stream.seek(max(offset, end - 65536))
+            block = stream.read(65536)
+    except OSError:
+        return offset, False
+    done = any(line.startswith((b"logger=migrator ", b"logger=resource-migrator ")) and
+               b'msg="Migration successfully executed"' in line for line in block.splitlines())
+    return end, done
 
 
 def require_ports(ports):
@@ -101,6 +124,31 @@ def local_disk(runtime):
         raise RuntimeError("System disk reserve is below 5 GiB")
     if shutil.disk_usage(runtime).free < 2 * 1024**3:
         raise RuntimeError("Runtime disk reserve is below 2 GiB")
+
+
+def storage_warning(path):
+    """Report broad allow entries without claiming to compute effective Windows rights."""
+    if os.name != "nt":
+        return None
+    script = (
+        "$ErrorActionPreference='Stop';"
+        "$acl=Get-Acl -LiteralPath $env:RKMMP_ACL_TARGET;"
+        "$rules=$acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]);"
+        "foreach($r in $rules){if($r.AccessControlType -eq 'Allow' -and "
+        "$r.IdentityReference.Value -in @('S-1-1-0','S-1-5-11','S-1-5-32-545') -and "
+        "([int]$r.FileSystemRights -band 7)){exit 3}};exit 0"
+    )
+    try:
+        result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                                env=dict(os.environ, RKMMP_ACL_TARGET=str(path)), timeout=10,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        return "Storage ACL could not be verified"
+    if result.returncode == 3:
+        return "Storage ACL grants broad access. Check operator and service permissions before using private data"
+    if result.returncode:
+        return "Storage ACL could not be verified"
+    return None
 
 
 def model_presence():
@@ -277,6 +325,12 @@ class Managed:
                         key in {"DEEPSEEK_API_KEY","HF_TOKEN","HUGGING_FACE_HUB_TOKEN"}):
                     env.pop(key)
         env.update(variables)
+        migration_log = None
+        offset = 0
+        if name == "grafana":
+            migration_log = private_path(self.runtime / "grafana" / "logs" / "grafana.log")
+            if migration_log.is_file():
+                offset = migration_log.stat().st_size
         child = subprocess.Popen(command, cwd=cwd or ROOT, env=env, stdin=subprocess.DEVNULL,
                                  stdout=output, stderr=subprocess.STDOUT, creationflags=self.flags)
         self.children[name] = child
@@ -284,13 +338,27 @@ class Managed:
                                             port=check[0], probe=check[1])
         publish(self.runtime, self.state)
         # A fresh Grafana database runs many synchronous migrations before /api/health is served.
-        limit = monotonic() + (GRAFANA_READY_SECONDS if name == "grafana" else SERVICE_READY_SECONDS)
+        started = monotonic()
+        limit = started + (GRAFANA_READY_SECONDS if name == "grafana" else SERVICE_READY_SECONDS)
+        last_commit = None
+        next_check = started
         while monotonic() < limit and child.poll() is None:
             if stop.is_file():
                 raise InterruptedError("Startup stopped")
             if reachable(*check):
                 return
+            now = monotonic()
+            if migration_log is not None and now >= next_check:
+                offset, committed = migration_progress(migration_log, offset)
+                if committed:
+                    last_commit = now
+                next_check = now + 2
+                if last_commit is not None:
+                    limit = min(started + GRAFANA_MAX_SECONDS,
+                                max(limit, last_commit + GRAFANA_POST_MIGRATION_SECONDS))
             sleep(.25)
+        if last_commit is not None:
+            raise RuntimeError("Grafana migrations progressed but database health was not ready in time")
         raise RuntimeError(f"{name} did not become ready; see its local log")
 
     def stop(self, names=None):
@@ -336,6 +404,10 @@ def supervise(args, runtime, token):
                 protected=private_root(args.auth_root.absolute())
                 if not protected.is_dir():
                     raise RuntimeError("Initialize the protected account directory and queue first")
+                for folder in (protected, runtime):
+                    warning = storage_warning(folder)
+                    if warning and warning not in state["warnings"]:
+                        state["warnings"].append(warning)
                 files.enter_context(process_lock(protected / "native-stand.lock"))
             apps = prepare_apps(args, runtime, ports)
             if apps:
