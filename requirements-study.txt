@@ -1,4 +1,9 @@
 python-dotenv==1.2.4
 numpy==2.5.5
 ragas==0.4.4
+diskcache>=5.6.4,<6
+filelock>=4.3.0,<5
+# Keep the tested dependency chain that no longer pulls in orjson.
+langsmith>=0.18.3,<0.19
+langgraph-sdk>=0.4.17,<0.5
 pydantic==2.14.4

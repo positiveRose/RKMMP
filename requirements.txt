@@ -10,4 +10,4 @@ pyannote.audio==4.0.7
 faster-whisper==1.2.1
 ctranslate2==4.9.0
 # faster-whisper 1.2.1 requires the metadata_errors option removed in PyAV 19.
-av==18.1.0
+av==18.1.1
