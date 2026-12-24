@@ -12,6 +12,7 @@ import subprocess
 import sys
 from time import monotonic, sleep
 import tomllib
+from urllib.error import HTTPError
 from urllib.request import build_opener, ProxyHandler
 from uuid import uuid4
 
@@ -342,11 +343,32 @@ class Managed:
         limit = started + (GRAFANA_READY_SECONDS if name == "grafana" else SERVICE_READY_SECONDS)
         last_commit = None
         next_check = started
+        next_probe = started
+        healthy = False
         while monotonic() < limit and child.poll() is None:
             if stop.is_file():
                 raise InterruptedError("Startup stopped")
-            if reachable(*check):
-                return
+            if monotonic() >= next_probe and reachable(*check):
+                if name != "grafana":
+                    return
+                healthy = True
+                from src.windows_monitoring_check import grafana_provisioned
+                try:
+                    prom = self.state["services"].get("prometheus")
+                    grafana_provisioned(self.runtime, check[0], deadline=limit,
+                                        prometheus_port=prom["port"] if prom else None)
+                except HTTPError as error:
+                    if error.code in (401, 403):
+                        # Operators can rotate the bootstrap password after installation.
+                        # Keep the UI available, but explicitly flag unverified provisioning.
+                        self.state["warnings"].append("Grafana: provisioning unverified, check the UI with current credentials")
+                        return
+                except (OSError, ValueError, KeyError, TypeError):
+                    pass
+                else:
+                    if monotonic() < limit and child.poll() is None:
+                        return
+                next_probe = monotonic() + 2
             now = monotonic()
             if migration_log is not None and now >= next_check:
                 offset, committed = migration_progress(migration_log, offset)
@@ -357,6 +379,10 @@ class Managed:
                     limit = min(started + GRAFANA_MAX_SECONDS,
                                 max(limit, last_commit + GRAFANA_POST_MIGRATION_SECONDS))
             sleep(.25)
+        if child.poll() is not None:
+            raise RuntimeError(f"{name} exited before readiness")
+        if healthy:
+            raise RuntimeError("Grafana database responded but provisioning was not ready in time")
         if last_commit is not None:
             raise RuntimeError("Grafana migrations progressed but database health was not ready in time")
         raise RuntimeError(f"{name} did not become ready; see its local log")

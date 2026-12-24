@@ -7,20 +7,25 @@ import re
 import subprocess
 from time import monotonic, sleep, time
 from urllib.parse import urlencode
-from urllib.request import build_opener, ProxyHandler, Request
+from urllib.request import build_opener, ProxyHandler, Request, HTTPRedirectHandler
 
 from src.access import private_path, private_root
 from src.windows_monitoring import ROOT, installed
 from src.windows_stand import active, read_state
 
-CLIENT=build_opener(ProxyHandler({}))
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
 
 
-def request(port,path,auth=None):
+CLIENT = build_opener(ProxyHandler({}), NoRedirect())
+
+
+def request(port,path,auth=None,*,timeout=4):
     if not isinstance(port,int) or not 1<=port<=65535 or not path.startswith("/"):
         raise ValueError("Invalid local verification target")
     headers={"Authorization":auth} if auth else {}
-    with CLIENT.open(Request(f"http://127.0.0.1:{port}"+path,headers=headers),timeout=4) as response:
+    with CLIENT.open(Request(f"http://127.0.0.1:{port}"+path,headers=headers),timeout=timeout) as response:
         return response.read(2*1024**2)
 
 
@@ -64,20 +69,41 @@ def check_prometheus(runtime,state,port):
     raise RuntimeError("Timed out waiting for scrape and matching values")
 
 
-def check_grafana(runtime,port):
+def grafana_provisioned(runtime, port, *, deadline=None, prometheus_port=None):
     # The bootstrap credential exists only in the ACL-protected native runtime directory.
     password=private_path(runtime/"grafana"/"private"/"bootstrap").read_bytes().strip()
     auth="Basic "+b64encode(b"admin:"+password).decode("ascii")
-    source=json.loads(request(port,"/api/datasources/uid/rkmmp-prom",auth))
+
+    def read(path):
+        remaining = 4 if deadline is None else min(4, deadline - monotonic())
+        if remaining <= 0:
+            raise TimeoutError("Grafana readiness deadline reached")
+        return json.loads(request(port, path, auth, timeout=remaining))
+
+    source = read("/api/datasources/uid/rkmmp-prom")
     if source.get("type")!="prometheus" or not source.get("url","").startswith("http://127.0.0.1:"):
         raise ValueError("Provisioned datasource mismatch")
+    if prometheus_port is not None and source["url"] != f"http://127.0.0.1:{prometheus_port}":
+        raise ValueError("Unexpected Prometheus port")
     files=list((ROOT/"deploy/grafana/dashboards").glob("*.json"))
-    evaluated = with_samples = 0
+    if not files:
+        raise ValueError("Missing dashboard definitions")
+    proxy = read("/api/datasources/proxy/uid/rkmmp-prom/api/v1/query?query=up")
+    if proxy.get("status") != "success" or not isinstance(proxy.get("data", {}).get("result"), list):
+        raise ValueError("Prometheus datasource unavailable")
     for file in files:
         local=json.loads(file.read_text(encoding="utf-8"))
-        remote=json.loads(request(port,"/api/dashboards/uid/"+local["uid"],auth))
+        remote = read("/api/dashboards/uid/" + local["uid"])
         if remote["dashboard"]["title"]!=local["title"] or len(remote["dashboard"]["panels"])!=len(local["panels"]):
             raise ValueError("Provisioned dashboard mismatch")
+    return auth, files
+
+
+def check_grafana(runtime,port):
+    auth, files = grafana_provisioned(runtime, port)
+    evaluated = with_samples = 0
+    for file in files:
+        local = json.loads(file.read_text(encoding="utf-8"))
         for panel in local["panels"]:
             for target in panel.get("targets", []):
                 query = urlencode({"query": target["expr"]})

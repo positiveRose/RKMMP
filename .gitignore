@@ -100,7 +100,16 @@ dist/
 /reports/
 /runtime/
 /private/
-/transcripts/
+transcripts/
+exports/
+transcript.txt
+transcript.json
+transcript.docx
+export.txt
+export.json
+export.docx
+tokens.json
+*.docx
 /rkmmp-envs/
 /github-release/
 *.bak

@@ -185,6 +185,8 @@ def test_grafana_wait_is_bounded_by_current_migrations(tmp_path, monkeypatch, pr
     monkeypatch.setattr(stand, "monotonic", lambda: clock[0])
     monkeypatch.setattr(stand, "sleep", lambda _: clock.__setitem__(0, clock[0] + 1))
     monkeypatch.setattr(stand, "reachable", lambda *_: clock[0] >= ready_at)
+    from src import windows_monitoring_check as checks
+    monkeypatch.setattr(checks, "grafana_provisioned", lambda *args, **kwargs: None)
     monkeypatch.setattr(stand, "migration_progress", lambda _, offset: (offset + 1, progress))
     monkeypatch.setattr(stand, "fingerprint", lambda _: "fixture")
     monkeypatch.setattr(stand.subprocess, "Popen", lambda *_a, **_kw: SimpleNamespace(pid=1, poll=lambda: None))
@@ -214,3 +216,47 @@ def test_monitoring_requires_five_consecutive_up_scrapes_per_target():
     history[0]["values"][1][1] = "1"
     history[0]["values"][-1][0] += 15
     assert not stable_targets(history)
+
+
+def test_grafana_health_alone_cannot_signal_ready(tmp_path, monkeypatch):
+    from contextlib import ExitStack
+    from types import SimpleNamespace
+
+    (tmp_path / "logs").mkdir()
+    clock = [0]
+    monkeypatch.setattr(stand, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(stand, "sleep", lambda _: clock.__setitem__(0, clock[0] + 1))
+    monkeypatch.setattr(stand, "reachable", lambda *_: True)
+    monkeypatch.setattr(stand, "migration_progress", lambda _, offset: (offset, False))
+    monkeypatch.setattr(stand, "fingerprint", lambda _: "fixture")
+    monkeypatch.setattr(stand.subprocess, "Popen", lambda *_a, **_kw: SimpleNamespace(pid=1, poll=lambda: None))
+    with ExitStack() as stack:
+        managed = stand.Managed(tmp_path, {"token": "fixture", "services": {}}, stack)
+        with pytest.raises(RuntimeError, match="provisioning"):
+            managed.launch("grafana", [], {}, (3000, "/api/health"))
+        assert clock[0] == stand.GRAFANA_READY_SECONDS
+
+def test_grafana_provisioning_validates_datasource_and_dashboard(tmp_path, monkeypatch):
+    from src import windows_monitoring_check as checks
+
+    private = tmp_path / "grafana/private"
+    private.mkdir(parents=True)
+    (private / "bootstrap").write_bytes(b"synthetic")
+    folder = tmp_path / "deploy/grafana/dashboards"
+    folder.mkdir(parents=True)
+    (folder / "test.json").write_text('{"uid":"sample","title":"Test","panels":[]}')
+    monkeypatch.setattr(checks, "ROOT", tmp_path)
+    responses = {
+        "/api/datasources/uid/rkmmp-prom": b'{"type":"prometheus","url":"http://127.0.0.1:9090"}',
+        "/api/datasources/proxy/uid/rkmmp-prom/api/v1/query?query=up": b'{"status":"success","data":{"result":[]}}',
+        "/api/dashboards/uid/sample": b'{"dashboard":{"title":"Test","panels":[]}}',
+    }
+    monkeypatch.setattr(checks, "request", lambda port, path, *args, **kwargs: responses[path])
+    checks.grafana_provisioned(tmp_path, 3000, prometheus_port=9090)
+    with pytest.raises(ValueError, match="port"):
+        checks.grafana_provisioned(tmp_path, 3000, prometheus_port=9091)
+    responses["/api/dashboards/uid/sample"] = b'{"dashboard":{"title":"Different","panels":[]}}'
+    with pytest.raises(ValueError, match="dashboard"):
+        checks.grafana_provisioned(tmp_path, 3000)
+    with pytest.raises(TimeoutError):
+        checks.grafana_provisioned(tmp_path, 3000, deadline=0)
