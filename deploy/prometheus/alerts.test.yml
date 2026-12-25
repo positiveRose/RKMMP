@@ -1,0 +1,496 @@
+# Promtool scenarios at production thresholds and rule durations.
+# The nominal 10% ramp can exceed the strict threshold after floating-point extrapolation.
+rule_files:
+- alerts.yml
+evaluation_interval: 15s
+tests:
+- interval: 15s
+  input_series:
+  - series: up{job="rkmmp_worker"}
+    values: 1 0 1 1 0 0 0 0 0 0 0 0 0 0 1 1 1 1
+  alert_rule_test:
+  - eval_time: 0s
+    alertname: RKMMPProcessUnavailable
+    exp_alerts: []
+  - eval_time: 15s
+    alertname: RKMMPProcessUnavailable
+    exp_alerts: []
+  - eval_time: 30s
+    alertname: RKMMPProcessUnavailable
+    exp_alerts: []
+  - eval_time: 60s
+    alertname: RKMMPProcessUnavailable
+    exp_alerts: []
+  - eval_time: 180s
+    alertname: RKMMPProcessUnavailable
+    exp_alerts:
+    - exp_labels:
+        job: rkmmp_worker
+  - eval_time: 210s
+    alertname: RKMMPProcessUnavailable
+    exp_alerts: []
+  promql_expr_test:
+  - expr: ALERTS{alertname="RKMMPProcessUnavailable",alertstate="pending"}
+    eval_time: 60s
+    exp_samples:
+    - labels: ALERTS{alertname="RKMMPProcessUnavailable",alertstate="pending",job="rkmmp_worker"}
+      value: 1
+- interval: 15s
+  input_series: []
+  alert_rule_test:
+  - eval_time: 900s
+    alertname: RKMMPProcessUnavailable
+    exp_alerts: []
+- interval: 15s
+  input_series:
+  - series: rkmmp_worker_available
+    values: 1 0 1 1 0 0 0 0 0 0 0 0 0 0 1 1 1 1
+  alert_rule_test:
+  - eval_time: 0s
+    alertname: RKMMPWorkerHeartbeatMissing
+    exp_alerts: []
+  - eval_time: 15s
+    alertname: RKMMPWorkerHeartbeatMissing
+    exp_alerts: []
+  - eval_time: 30s
+    alertname: RKMMPWorkerHeartbeatMissing
+    exp_alerts: []
+  - eval_time: 60s
+    alertname: RKMMPWorkerHeartbeatMissing
+    exp_alerts: []
+  - eval_time: 180s
+    alertname: RKMMPWorkerHeartbeatMissing
+    exp_alerts:
+    - exp_labels: {}
+  - eval_time: 210s
+    alertname: RKMMPWorkerHeartbeatMissing
+    exp_alerts: []
+  promql_expr_test:
+  - expr: ALERTS{alertname="RKMMPWorkerHeartbeatMissing",alertstate="pending"}
+    eval_time: 60s
+    exp_samples:
+    - labels: ALERTS{alertname="RKMMPWorkerHeartbeatMissing",alertstate="pending"}
+      value: 1
+- interval: 15s
+  input_series: []
+  alert_rule_test:
+  - eval_time: 900s
+    alertname: RKMMPWorkerHeartbeatMissing
+    exp_alerts: []
+- interval: 15s
+  input_series:
+  - series: rkmmp_queue_jobs{status="queued"}
+    values: 15 16 15 15 16 16 16 16 16 16 16 16 16 16 16 16 16 16 16 16 16 16 16 16 16 16 15 15 15 15
+  alert_rule_test:
+  - eval_time: 0s
+    alertname: RKMMPQueueGrowing
+    exp_alerts: []
+  - eval_time: 15s
+    alertname: RKMMPQueueGrowing
+    exp_alerts: []
+  - eval_time: 30s
+    alertname: RKMMPQueueGrowing
+    exp_alerts: []
+  - eval_time: 60s
+    alertname: RKMMPQueueGrowing
+    exp_alerts: []
+  - eval_time: 360s
+    alertname: RKMMPQueueGrowing
+    exp_alerts:
+    - exp_labels: {}
+  - eval_time: 390s
+    alertname: RKMMPQueueGrowing
+    exp_alerts: []
+  promql_expr_test:
+  - expr: ALERTS{alertname="RKMMPQueueGrowing",alertstate="pending"}
+    eval_time: 60s
+    exp_samples:
+    - labels: ALERTS{alertname="RKMMPQueueGrowing",alertstate="pending"}
+      value: 1
+- interval: 15s
+  input_series: []
+  alert_rule_test:
+  - eval_time: 900s
+    alertname: RKMMPQueueGrowing
+    exp_alerts: []
+- interval: 15s
+  input_series:
+  - series: rkmmp_queue_oldest_wait_seconds
+    values: 600 601 600 600 601 601 601 601 601 601 601 601 601 601 601 601 601 601 600 600 600 600
+  alert_rule_test:
+  - eval_time: 0s
+    alertname: RKMMPQueueStalled
+    exp_alerts: []
+  - eval_time: 15s
+    alertname: RKMMPQueueStalled
+    exp_alerts: []
+  - eval_time: 30s
+    alertname: RKMMPQueueStalled
+    exp_alerts: []
+  - eval_time: 60s
+    alertname: RKMMPQueueStalled
+    exp_alerts: []
+  - eval_time: 240s
+    alertname: RKMMPQueueStalled
+    exp_alerts:
+    - exp_labels: {}
+  - eval_time: 270s
+    alertname: RKMMPQueueStalled
+    exp_alerts: []
+  promql_expr_test:
+  - expr: ALERTS{alertname="RKMMPQueueStalled",alertstate="pending"}
+    eval_time: 60s
+    exp_samples:
+    - labels: ALERTS{alertname="RKMMPQueueStalled",alertstate="pending"}
+      value: 1
+- interval: 15s
+  input_series: []
+  alert_rule_test:
+  - eval_time: 900s
+    alertname: RKMMPQueueStalled
+    exp_alerts: []
+- interval: 15s
+  input_series:
+  - series: rkmmp_queue_disk_free_bytes
+    values: 2048 2047 2048 2048 2047 2047 2047 2047 2047 2047 2048 2048 2048 2048
+  - series: rkmmp_queue_disk_reserve_bytes
+    values: 2048+0x100
+  alert_rule_test:
+  - eval_time: 0s
+    alertname: RKMMPDiskReserve
+    exp_alerts: []
+  - eval_time: 15s
+    alertname: RKMMPDiskReserve
+    exp_alerts: []
+  - eval_time: 30s
+    alertname: RKMMPDiskReserve
+    exp_alerts: []
+  - eval_time: 60s
+    alertname: RKMMPDiskReserve
+    exp_alerts: []
+  - eval_time: 120s
+    alertname: RKMMPDiskReserve
+    exp_alerts:
+    - exp_labels: {}
+  - eval_time: 150s
+    alertname: RKMMPDiskReserve
+    exp_alerts: []
+  promql_expr_test:
+  - expr: ALERTS{alertname="RKMMPDiskReserve",alertstate="pending"}
+    eval_time: 60s
+    exp_samples:
+    - labels: ALERTS{alertname="RKMMPDiskReserve",alertstate="pending"}
+      value: 1
+- interval: 15s
+  input_series: []
+  alert_rule_test:
+  - eval_time: 900s
+    alertname: RKMMPDiskReserve
+    exp_alerts: []
+- interval: 15s
+  input_series:
+  - series: rkmmp_circuit_state{backend="deepseek"}
+    values: 0 1 0 0 1 1 1 1 1 1 1 1 1 1 2 2 2 2
+  alert_rule_test:
+  - eval_time: 0s
+    alertname: RKMMPGeneratorCircuitOpen
+    exp_alerts: []
+  - eval_time: 15s
+    alertname: RKMMPGeneratorCircuitOpen
+    exp_alerts: []
+  - eval_time: 30s
+    alertname: RKMMPGeneratorCircuitOpen
+    exp_alerts: []
+  - eval_time: 60s
+    alertname: RKMMPGeneratorCircuitOpen
+    exp_alerts: []
+  - eval_time: 180s
+    alertname: RKMMPGeneratorCircuitOpen
+    exp_alerts:
+    - exp_labels:
+        backend: deepseek
+  - eval_time: 210s
+    alertname: RKMMPGeneratorCircuitOpen
+    exp_alerts: []
+  promql_expr_test:
+  - expr: ALERTS{alertname="RKMMPGeneratorCircuitOpen",alertstate="pending"}
+    eval_time: 60s
+    exp_samples:
+    - labels: ALERTS{alertname="RKMMPGeneratorCircuitOpen",alertstate="pending",backend="deepseek"}
+      value: 1
+- interval: 15s
+  input_series: []
+  alert_rule_test:
+  - eval_time: 900s
+    alertname: RKMMPGeneratorCircuitOpen
+    exp_alerts: []
+- interval: 15s
+  input_series:
+  - series: rkmmp_operations_total{operation="retrieval",status="error"}
+    values: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 20
+      20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20
+      20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+      0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+  - series: rkmmp_operations_total{operation="retrieval",status="success"}
+    values: 0+0x200
+  alert_rule_test:
+  - eval_time: 0s
+    alertname: RKMMPOperationErrors
+    exp_alerts: []
+  - eval_time: 660s
+    alertname: RKMMPOperationErrors
+    exp_alerts: []
+  - eval_time: 840s
+    alertname: RKMMPOperationErrors
+    exp_alerts:
+    - exp_labels: {}
+  - eval_time: 1350s
+    alertname: RKMMPOperationErrors
+    exp_alerts: []
+  - eval_time: 1650s
+    alertname: RKMMPOperationErrors
+    exp_alerts: []
+  promql_expr_test:
+  - expr: ALERTS{alertname="RKMMPOperationErrors",alertstate="pending"}
+    eval_time: 675s
+    exp_samples:
+    - labels: ALERTS{alertname="RKMMPOperationErrors",alertstate="pending"}
+      value: 1
+- interval: 15s
+  input_series: []
+  alert_rule_test:
+  - eval_time: 900s
+    alertname: RKMMPOperationErrors
+    exp_alerts: []
+- interval: 15s
+  input_series:
+  - series: rkmmp_timeouts_total{operation="retrieval"}
+    values: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 5
+      5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5
+      5 5 5 5 5 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+      0 0 0 0 0 0 0
+  alert_rule_test:
+  - eval_time: 0s
+    alertname: RKMMPOperationTimeouts
+    exp_alerts: []
+  - eval_time: 660s
+    alertname: RKMMPOperationTimeouts
+    exp_alerts: []
+  - eval_time: 840s
+    alertname: RKMMPOperationTimeouts
+    exp_alerts:
+    - exp_labels: {}
+  - eval_time: 1350s
+    alertname: RKMMPOperationTimeouts
+    exp_alerts: []
+  - eval_time: 1650s
+    alertname: RKMMPOperationTimeouts
+    exp_alerts: []
+  promql_expr_test:
+  - expr: ALERTS{alertname="RKMMPOperationTimeouts",alertstate="pending"}
+    eval_time: 675s
+    exp_samples:
+    - labels: ALERTS{alertname="RKMMPOperationTimeouts",alertstate="pending"}
+      value: 1
+- interval: 15s
+  input_series: []
+  alert_rule_test:
+  - eval_time: 900s
+    alertname: RKMMPOperationTimeouts
+    exp_alerts: []
+- interval: 15s
+  input_series:
+  - series: rkmmp_queue_events_total{status="failed"}
+    values: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 3
+      3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3
+      3 3 3 3 3 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+      0 0 0 0 0 0 0
+  alert_rule_test:
+  - eval_time: 0s
+    alertname: RKMMPPersistentAudioFailures
+    exp_alerts: []
+  - eval_time: 660s
+    alertname: RKMMPPersistentAudioFailures
+    exp_alerts: []
+  - eval_time: 840s
+    alertname: RKMMPPersistentAudioFailures
+    exp_alerts:
+    - exp_labels: {}
+  - eval_time: 1350s
+    alertname: RKMMPPersistentAudioFailures
+    exp_alerts: []
+  - eval_time: 1650s
+    alertname: RKMMPPersistentAudioFailures
+    exp_alerts: []
+  promql_expr_test:
+  - expr: ALERTS{alertname="RKMMPPersistentAudioFailures",alertstate="pending"}
+    eval_time: 675s
+    exp_samples:
+    - labels: ALERTS{alertname="RKMMPPersistentAudioFailures",alertstate="pending"}
+      value: 1
+- interval: 15s
+  input_series: []
+  alert_rule_test:
+  - eval_time: 900s
+    alertname: RKMMPPersistentAudioFailures
+    exp_alerts: []
+- interval: 15s
+  input_series:
+  - series: up{job="rkmmp_worker"}
+    values: 1 0
+  promql_expr_test:
+  - expr: up{job=~"rkmmp_rag|rkmmp_audio|rkmmp_worker"} == 0
+    eval_time: 0s
+    exp_samples: []
+  - expr: up{job=~"rkmmp_rag|rkmmp_audio|rkmmp_worker"} == 0
+    eval_time: 15s
+    exp_samples:
+    - labels: up{job="rkmmp_worker"}
+      value: 0
+- interval: 15s
+  input_series:
+  - series: rkmmp_worker_available
+    values: 1 0
+  promql_expr_test:
+  - expr: rkmmp_worker_available == 0
+    eval_time: 0s
+    exp_samples: []
+  - expr: rkmmp_worker_available == 0
+    eval_time: 15s
+    exp_samples:
+    - labels: rkmmp_worker_available{}
+      value: 0
+- interval: 15s
+  input_series:
+  - series: rkmmp_queue_jobs{status="queued"}
+    values: 15 16 17
+  promql_expr_test:
+  - expr: sum(rkmmp_queue_jobs{status=~"queued|retry_wait"}) >= 16
+    eval_time: 0s
+    exp_samples: []
+  - expr: sum(rkmmp_queue_jobs{status=~"queued|retry_wait"}) >= 16
+    eval_time: 15s
+    exp_samples:
+    - labels: '{}'
+      value: 16
+  - expr: sum(rkmmp_queue_jobs{status=~"queued|retry_wait"}) >= 16
+    eval_time: 30s
+    exp_samples:
+    - labels: '{}'
+      value: 17
+- interval: 15s
+  input_series:
+  - series: rkmmp_queue_oldest_wait_seconds
+    values: 599 600 601
+  promql_expr_test:
+  - expr: rkmmp_queue_oldest_wait_seconds > 600
+    eval_time: 0s
+    exp_samples: []
+  - expr: rkmmp_queue_oldest_wait_seconds > 600
+    eval_time: 15s
+    exp_samples: []
+  - expr: rkmmp_queue_oldest_wait_seconds > 600
+    eval_time: 30s
+    exp_samples:
+    - labels: rkmmp_queue_oldest_wait_seconds{}
+      value: 601
+- interval: 15s
+  input_series:
+  - series: rkmmp_queue_disk_free_bytes
+    values: 2049 2048 2047
+  - series: rkmmp_queue_disk_reserve_bytes
+    values: 2048+0x3
+  promql_expr_test:
+  - expr: rkmmp_queue_disk_free_bytes < rkmmp_queue_disk_reserve_bytes
+    eval_time: 0s
+    exp_samples: []
+  - expr: rkmmp_queue_disk_free_bytes < rkmmp_queue_disk_reserve_bytes
+    eval_time: 15s
+    exp_samples: []
+  - expr: rkmmp_queue_disk_free_bytes < rkmmp_queue_disk_reserve_bytes
+    eval_time: 30s
+    exp_samples:
+    - labels: rkmmp_queue_disk_free_bytes{}
+      value: 2047
+- interval: 15s
+  input_series:
+  - series: rkmmp_circuit_state{backend="deepseek"}
+    values: 0 1 2
+  promql_expr_test:
+  - expr: rkmmp_circuit_state{backend="deepseek"} == 1
+    eval_time: 0s
+    exp_samples: []
+  - expr: rkmmp_circuit_state{backend="deepseek"} == 1
+    eval_time: 15s
+    exp_samples:
+    - labels: rkmmp_circuit_state{backend="deepseek"}
+      value: 1
+  - expr: rkmmp_circuit_state{backend="deepseek"} == 1
+    eval_time: 30s
+    exp_samples: []
+- interval: 15s
+  input_series:
+  - series: rkmmp_operations_total{operation="retrieval",status="error"}
+    values: 0+0.125x60
+  - series: rkmmp_operations_total{operation="retrieval",status="success"}
+    values: 0+1.125x60
+  alert_rule_test:
+  - alertname: RKMMPOperationErrors
+    eval_time: 15m
+    exp_alerts:
+    - exp_labels: {}
+- interval: 15s
+  input_series:
+  - series: rkmmp_operations_total{operation="retrieval",status="error"}
+    values: 0+0.25x60
+  - series: rkmmp_operations_total{operation="retrieval",status="success"}
+    values: 0+1.0x60
+  alert_rule_test:
+  - alertname: RKMMPOperationErrors
+    eval_time: 15m
+    exp_alerts:
+    - exp_labels: {}
+- interval: 15s
+  input_series:
+  - series: rkmmp_timeouts_total{operation="retrieval"}
+    values: 0+0.0625x60
+  alert_rule_test:
+  - alertname: RKMMPOperationTimeouts
+    eval_time: 15m
+    exp_alerts: []
+- interval: 15s
+  input_series:
+  - series: rkmmp_timeouts_total{operation="retrieval"}
+    values: 0+0.125x60
+  alert_rule_test:
+  - alertname: RKMMPOperationTimeouts
+    eval_time: 15m
+    exp_alerts:
+    - exp_labels: {}
+- interval: 15s
+  input_series:
+  - series: rkmmp_queue_events_total{status="failed"}
+    values: 0+0.0625x60
+  alert_rule_test:
+  - alertname: RKMMPPersistentAudioFailures
+    eval_time: 15m
+    exp_alerts: []
+- interval: 15s
+  input_series:
+  - series: rkmmp_queue_events_total{status="failed"}
+    values: 0+0.125x60
+  alert_rule_test:
+  - alertname: RKMMPPersistentAudioFailures
+    eval_time: 15m
+    exp_alerts:
+    - exp_labels: {}
+- interval: 15s
+  input_series:
+  - series: rkmmp_operations_total{operation="retrieval",status="error"}
+    values: 0+0.125x60
+  - series: rkmmp_operations_total{operation="retrieval",status="success"}
+    values: 0+1.375x60
+  alert_rule_test:
+  - alertname: RKMMPOperationErrors
+    eval_time: 15m
+    exp_alerts: []

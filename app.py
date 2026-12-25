@@ -1,21 +1,35 @@
 r"""Run: .venv\Scripts\python.exe -m streamlit run app.py"""
-from pathlib import Path
+from base64 import b64encode
 import uuid
+import sqlite3
 import streamlit as st
-from config import ROOT, Settings, INPUTS, OUTPUTS
+from config import Settings
 from src.audio_processor import SUPPORTED
-from src.document_export import export_documents, timestamp
+from src.audio_jobs import JobRejected
+from src.document_export import timestamp
 from src.models import Dialogue
-from src.pipeline import process_recording
+from src.streamlit_auth import require_access
+from src.workspaces import AudioWorkspace, FORMATS
+from src.health import readiness
+from src.observability import correlation, error_type, observe, start_metrics_server
 
+start_metrics_server(health=lambda:readiness("audio"))
 st.set_page_config(page_title='РКММП — анализ диалогов', layout='wide')
 st.title('Распознавание речевых диалогов')
 st.caption('Базовая версия · локальная обработка · русский язык')
+def demo():
+    st.info("Демонстрация · синтетический пример · загрузки отключены")
+    st.text("00:00–00:04  Говорящий 1: Подготовим демонстрационный стенд.")
+    st.text("00:04–00:08  Говорящий 2: Проверим изоляцию локальных результатов.")
+
+
+workspace = AudioWorkspace(require_access(demo))
 processing, results = st.tabs(['Обработка', 'Результаты'])
 
 with processing:
     st.info('При первом запуске загружаются веса моделей. Аудио обрабатывается локально. Для Community-1 примите условия на Hugging Face и задайте HF_TOKEN в .env.')
-    uploaded = st.file_uploader('Аудио или видео', type=[s[1:] for s in sorted(SUPPORTED)])
+    uploaded = st.file_uploader('Аудио или видео', type=[s[1:] for s in sorted(SUPPORTED)],
+                                max_upload_size=workspace.queue.limits.upload_mib)
     model = st.selectbox('Модель распознавания', ['tiny', 'base', 'small', 'medium', 'large-v3', 'turbo'], index=2)
     count = st.number_input('Количество говорящих (0 — автоматически)', min_value=0, max_value=50, value=0)
     device = st.selectbox('Устройство', ['auto', 'cpu', 'cuda'], help='auto: попытка GPU, при ошибке — повтор на CPU. cuda: ошибки показываются без перехода на CPU.')
@@ -23,30 +37,62 @@ with processing:
         beam = st.number_input('Размер луча поиска', min_value=1, max_value=10, value=5)
         vad = st.checkbox('Фильтр речевой активности (VAD)', value=True)
         context = st.checkbox('Учитывать текст предыдущего сегмента', value=False)
-    if st.button('Начать обработку', disabled=uploaded is None, type='primary'):
+    jobs = workspace.jobs()
+    if jobs is None:
+        st.warning("Очередь аудио не настроена или недоступна.")
+    if st.button('Начать обработку', disabled=uploaded is None or jobs is None, type='primary'):
         try:
-            folder = INPUTS / uuid.uuid4().hex
-            folder.mkdir(parents=True, exist_ok=False)
-            name = Path(uploaded.name.replace('\\', '/')).name
-            source = folder / name
-            with source.open('xb') as handle:
-                handle.write(uploaded.getbuffer())
-            bar = st.progress(0, text='Подготовка')
-            dialogue, paths = process_recording(source, Settings(model=model, num_speakers=count or None,
-                device=device, beam_size=beam, vad_filter=vad, condition_on_previous_text=context),
-                lambda value, text: bar.progress(value, text=text), source_name=name)
-            st.session_state['dialogue'] = dialogue.to_dict()
-            st.session_state['paths'] = {k: str(v) for k, v in paths.items()}
-            st.session_state['revision'] = uuid.uuid4().hex
-            st.success('Готово. Откройте раздел «Результаты».')
-        except Exception as exc:
-            st.error(str(exc))
+            with correlation() as operation_id, observe("audio_upload"):
+                job = workspace.enqueue(uploaded.name,uploaded.getbuffer(),
+                    Settings(model=model,num_speakers=count or None,device=device,beam_size=beam,
+                             vad_filter=vad,condition_on_previous_text=context), correlation_id=operation_id)
+            st.session_state["queued_notice"] = job
+            st.rerun()
+        except JobRejected as exc:
+            message = {"queue_full":"Очередь заполнена.","rate_limit":"Слишком много новых заданий.",
+                       "disk":"Недостаточно места для безопасной обработки.","size":"Размер файла превышает лимит."}
+            st.warning(message.get(exc.code,"Задание не принято."))
+        except (OSError,ValueError,RuntimeError,sqlite3.Error) as exc:
+            st.error(f"Не удалось сохранить задание ({error_type(exc)}).")
+    if submitted := st.session_state.pop("queued_notice",None):
+        st.success(f"Задание принято: {submitted}")
+    if jobs:
+        names = {"queued":"Ожидает","running":"Обрабатывается","retry_wait":"Ожидает повтора",
+                 "completed":"Готово","failed":"Требуется проверка","cancelled":"Отменено"}
+        st.button("Обновить состояния")
+        for job in jobs:
+            with st.expander(f"{job.source_name} · {names[job.status]} · {job.id[:8]}"):
+                st.progress(job.progress)
+                try:
+                    if job.status in {"queued","running","retry_wait"}:
+                        if st.button("Отменить",key="cancel_"+job.id):
+                            workspace.queue.cancel(workspace.access.identity,job.id)
+                            st.rerun()
+                    elif job.status=="failed":
+                        st.text(f"Причина: {job.error}. Попыток: {job.attempts}.")
+                        if st.button("Поставить повторно",key="retry_"+job.id):
+                            workspace.queue.retry(workspace.access.identity,job.id)
+                            st.rerun()
+                except (OSError,RuntimeError,ValueError,sqlite3.Error):
+                    st.warning("Изменить состояние задания не удалось.")
 
 with results:
-    if 'dialogue' not in st.session_state:
+    current = st.session_state.get("reference")
+    try:
+        available = workspace.completed()
+        if available:
+            with st.form("previous_record"):
+                selected = st.selectbox("Сохранённые результаты", available)
+                if st.form_submit_button("Открыть"):
+                    st.session_state["reference"] = current = selected
+                    st.session_state["revision"] = uuid.uuid4().hex
+        data = workspace.result(current).to_dict() if current else None
+    except (OSError, ValueError):
+        st.error("Результат недоступен.")
+        data = None
+    if data is None:
         st.write('Здесь появится расшифровка обработанной записи.')
     else:
-        data = st.session_state['dialogue']
         st.subheader(data['source'])
         st.write(f"Длительность: {timestamp(data['duration'])}. Говорящих: {len(data['speakers'])}.")
         for warning in data['metadata'].get('warnings', []):
@@ -97,20 +143,28 @@ with results:
                                 original['uncertain'] = row['speaker'] is None
                             original.update(speaker=row['speaker'], text=row['text'], words=[])
                     updated['metadata']['manual_edits'] = True
-                    paths = export_documents(Dialogue.from_dict(updated), OUTPUTS)
-                    st.session_state['dialogue'] = updated
-                    st.session_state['paths'] = {k: str(v) for k, v in paths.items()}
+                    with observe("manual_export"):
+                        reference = workspace.save(current, Dialogue.from_dict(updated))
+                    st.session_state['reference'] = reference
                     st.session_state['revision'] = uuid.uuid4().hex
                     st.session_state['manual_export_saved'] = True
                     st.rerun()
                 except Exception as exc:
-                    st.error(str(exc))
+                    st.error(f"Не удалось завершить операцию ({error_type(exc)}).")
         elif not unaligned:
             st.info('Речь не распознана.')
         with st.expander('Перекрытия речи'):
             st.json(data['overlaps'])
-        for ext, path in st.session_state.get('paths', {}).items():
-            target = Path(path)
-            st.download_button(f'Скачать {ext.upper()}', target.read_bytes(), file_name=target.name,
-                mime={'docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-                      'txt': 'text/plain', 'json': 'application/json'}[ext])
+        for ext, mime in FORMATS.items():
+            if st.button(f'Подготовить {ext.upper()}', key=f'prepare_{ext}'):
+                try:
+                    with observe("download"):
+                        payload = b64encode(workspace.read(current, ext)).decode("ascii")
+                    # Inline bytes go only to this authenticated WebSocket session. Streamlit's
+                    # shared media endpoint is not used for protected files.
+                    st.components.v1.html(
+                        f'<a download="transcript.{ext}" href="data:{mime};base64,{payload}">'
+                        f'Скачать {ext.upper()}</a>', height=38,
+                    )
+                except OSError:
+                    st.warning("Экспорт временно недоступен.")

@@ -1,7 +1,10 @@
 # Install the matching PyTorch wheel from the CPU or CUDA index first.
-torch==2.11.0
+torch==2.13.0
 numpy==2.5.4
 python-dotenv==1.2.4
 huggingface-hub==2.4.0
+filelock>=4.3.0,<5
+# Windows wheel installation fix, compatible with PyTorch 2.13.
+setuptools>=84.1.0,<85
 safetensors==0.8.0
 transformers==5.25.1

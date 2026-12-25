@@ -165,16 +165,15 @@ def test_score_adapter_preserves_undefined_and_checkpoints(tmp_path):
     assert aggregates([recovered], ["Faithfulness"])["calibration"]["Faithfulness"]["n"] == 0
 
 
-def test_streamlit_explicit_generation_and_rerun(monkeypatch, tmp_path):
+def test_streamlit_explicit_generation_and_rerun(monkeypatch, tmp_path, ui_rag_db):
     from streamlit.testing.v1 import AppTest
     from src.rag.store import Store
 
-    db = tmp_path / "index.sqlite"
+    db = ui_rag_db
     store = Store(db)
     passage = "Релиз назначен на пятницу"
     store.put(assemble("план.txt", b"plan", [(passage, dict(id="1", speaker="UNKNOWN",
                                                           uncertain=True, start_seconds=1, end_seconds=4))]))
-    monkeypatch.setenv("RKMMP_RAG_DB", str(db))
     calls = []
 
     def generate(self, prompt, maximum):

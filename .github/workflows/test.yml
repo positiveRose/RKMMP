@@ -20,5 +20,5 @@ jobs:
         with:
           python-version: '3.12'
       # The fixed VAD tests import the speech library but use no model weights.
-      - run: python -m pip install -r requirements-core.txt faster-whisper==1.2.1 ctranslate2==4.9.0 av==18.1.0
+      - run: python -m pip install -r requirements-core.txt faster-whisper==1.2.1 ctranslate2==4.9.0 av==18.1.1
       - run: python -B -m pytest -q -p no:cacheprovider

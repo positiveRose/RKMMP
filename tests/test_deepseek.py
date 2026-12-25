@@ -85,6 +85,35 @@ def hits(qid="d11"):
     return [Hit(c, 1) for c in synthetic(case)[1]]
 
 
+def test_grounded_provider_failure_reaches_circuit(tmp_path):
+    from src.resilience import Circuit, CircuitOpen
+
+    now = [1.0]
+    circuit = Circuit("deepseek", threshold=2, cooldown=5, clock=lambda: now[0])
+    failure = HTTPError(URL, 503, "Fixture unavailable", {}, BytesIO(b""))
+    # Independent synthetic ledgers let the circuit observe both failures while
+    # each client's budget guard still holds unknown costs in its own ledger.
+    clients = []
+    fixtures = [("service", failure), ("timeout", TimeoutError()), ("recovery", envelope(reply()))]
+    for name, response in fixtures:
+        root = tmp_path / name
+        root.mkdir()
+        clients.append(transport(root, [response]))
+    evidence = hits()
+    for (client, _, requests), expected in zip(clients, ("http_503", "timeout")):
+        with pytest.raises(InvalidAnswer) as wrapped:
+            circuit.run(lambda: answer(client, evidence))
+        assert wrapped.value.code == expected
+        assert len(requests) == 1
+    client, _, requests = clients[-1]
+    with pytest.raises(CircuitOpen):
+        circuit.run(lambda: answer(client, evidence))
+    assert requests == []
+    now[0] += 6
+    validated, _ = circuit.run(lambda: answer(client, evidence))
+    assert validated.status == "answered" and len(requests) == 1
+
+
 def test_candidate_changes_only_system_prompt_for_false_premise():
     client = DeepSeek(None)
     evidence = hits("d10")
@@ -607,17 +636,16 @@ def test_experiment_resume_after_checkpoint_loss(tmp_path, monkeypatch):
     assert result["G1-B"]["completed"] == 1
 
 
-def test_streamlit_requires_consent_and_no_rerun_payment(tmp_path, monkeypatch):
+def test_streamlit_requires_consent_and_no_rerun_payment(tmp_path, monkeypatch, ui_rag_db):
     from streamlit.testing.v1 import AppTest
     from src.rag.store import Store
     from src.rag.documents import assemble
 
-    store = Store(tmp_path / "ui.sqlite")
+    store = Store(ui_rag_db)
     store.put(assemble("Акт", b"sample", [("Алёна Ёлкина оформила акт № 37", {"id": "1"})]))
     policy_path = tmp_path / "policy.json"
     policy_path.write_text('{"max_attempts":2,"max_usd":"1","input_usd_per_million":"1","output_usd_per_million":"2"}')
     monkeypatch.setenv("RKMMP_RAG_PROVIDER", "deepseek")
-    monkeypatch.setenv("RKMMP_RAG_DB", str(tmp_path / "ui.sqlite"))
     monkeypatch.setenv("RKMMP_DEEPSEEK_POLICY", str(policy_path))
     monkeypatch.setenv("RKMMP_DEEPSEEK_LEDGER", str(tmp_path / "ui-ledger.sqlite"))
     monkeypatch.delenv("RKMMP_RAG_E5", raising=False)
@@ -650,3 +678,23 @@ def test_streamlit_requires_consent_and_no_rerun_payment(tmp_path, monkeypatch):
     assert any("Ёлкина" in e.value and "[S1]" in e.value for e in ui.text)
     click()
     assert calls == [URL]
+
+
+def test_ledger_rejects_invalid_counts_without_changing_reservations(tmp_path):
+    ledger = Ledger(tmp_path / "ledger.sqlite", Policy(2, Decimal("1"), Decimal("1"), Decimal("2")))
+    for counts in [(-1, 1), (1, -1), (True, 1), (1, 0), (1, 0.5)]:
+        with pytest.raises(ValueError):
+            ledger.reserve("invalid", *counts)
+    assert ledger.summary() == []
+    attempt, _ = ledger.reserve("valid", 10, 1)
+    with pytest.raises(ValueError):
+        ledger.finish(attempt, "error", "invalid", usage=(10, -1))
+    assert ledger.pending()[0]["id"] == attempt
+
+
+def test_unavailable_ledger_stops_before_transport(tmp_path):
+    client, ledger, requests = transport(tmp_path, [envelope(reply())])
+    ledger.path.mkdir()
+    with pytest.raises(sqlite3.Error):
+        client.complete(("system", "synthetic"), 32, lambda x: x, "test")
+    assert not requests

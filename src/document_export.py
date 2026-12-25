@@ -40,9 +40,10 @@ def export_documents(dialogue: Dialogue, output_dir: Path):
     output_dir.mkdir(parents=True, exist_ok=True)
     safe = re.sub(r'[^\w.-]+', '_', Path(dialogue.source).stem, flags=re.UNICODE)[:70] or 'recording'
     folder = output_dir / f'{safe}_{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex}'
-    folder.mkdir(exist_ok=False)
     text = plain_text(dialogue)
-    paths = {ext: folder / f'transcript.{ext}' for ext in ('docx', 'txt', 'json')}
+    staged = folder.with_name(f'.{folder.name}.pending')
+    staged.mkdir(exist_ok=False)
+    paths = {ext: staged / f'transcript.{ext}' for ext in ('docx', 'txt', 'json')}
     try:
         paths['txt'].write_text(text, encoding='utf-8')
         paths['json'].write_text(json.dumps(dialogue.to_dict(), ensure_ascii=False, indent=2, allow_nan=False), encoding='utf-8')
@@ -53,9 +54,10 @@ def export_documents(dialogue: Dialogue, output_dir: Path):
             # XML disallows some control characters found in user edits/filenames.
             p.add_run(re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f]', '', line))
         document.save(paths['docx'])
-    except Exception:
+        staged.rename(folder)
+    except BaseException:
         for path in paths.values():
             path.unlink(missing_ok=True)
-        folder.rmdir()
+        staged.rmdir()
         raise
-    return paths
+    return {ext: folder / path.name for ext, path in paths.items()}

@@ -8,16 +8,23 @@ import sqlite3
 from src.rag.documents import Block, Document, digest, safe_name
 from src.rag.search import Dense, checked_vectors
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 class Store:
-    def __init__(self, path):
+    def __init__(self, path, *, guard=None):
         self.path = Path(path)
+        self._guard = guard
+        if self._guard:
+            self._guard(self.path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        # Requests reopening an initialized store do not need a writer lock.
+        with self._connection() as db:
+            if db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION:
+                return
         with self._connection(write=True) as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, SCHEMA_VERSION):
+            if version not in (0, 1, SCHEMA_VERSION):
                 raise ValueError("Несовместимая версия хранилища")
             db.execute("CREATE TABLE IF NOT EXISTS docs (id TEXT PRIMARY KEY, "
                        "file_hash TEXT UNIQUE NOT NULL, payload TEXT NOT NULL)")
@@ -27,10 +34,15 @@ class Store:
                        "space TEXT NOT NULL, chunk_id TEXT NOT NULL, document_id TEXT NOT NULL, "
                        "version TEXT NOT NULL, vector BLOB NOT NULL, "
                        "PRIMARY KEY (space, chunk_id))")
+            db.execute("""CREATE TABLE IF NOT EXISTS document_versions (
+                document_id TEXT NOT NULL, version TEXT NOT NULL, payload TEXT NOT NULL,
+                PRIMARY KEY (document_id, version))""")
             db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     @contextmanager
     def _connection(self, write=False):
+        if self._guard:
+            self._guard(self.path)
         db = sqlite3.connect(self.path, timeout=15)
         try:
             if write:
@@ -63,9 +75,12 @@ class Store:
                 if replace_version is not None and existing.id != document.id:
                     raise ValueError("Эти байты уже принадлежат другому документу")
                 return existing, "duplicate"
-            prior = db.execute("SELECT file_hash FROM docs WHERE id=?", (document.id,)).fetchone()
+            prior = db.execute("SELECT file_hash,payload FROM docs WHERE id=?", (document.id,)).fetchone()
             if (prior[0] if prior else None) != replace_version:
                 raise ValueError("Версия изменилась. Обновите список документов.")
+            if prior:
+                db.execute("INSERT OR REPLACE INTO document_versions VALUES (?,?,?)",
+                           (document.id, *prior))
             db.execute("INSERT OR REPLACE INTO docs VALUES (?, ?, ?)",
                        (document.id, document.file_hash,
                         json.dumps(asdict(document), ensure_ascii=False, allow_nan=False)))
@@ -89,9 +104,27 @@ class Store:
             removed = db.execute("DELETE FROM docs WHERE id=? AND file_hash=?",
                                  (document_id, version)).rowcount
             if removed:
+                db.execute("DELETE FROM document_versions WHERE document_id=?", (document_id,))
                 db.execute("DELETE FROM dense")
                 db.execute("DELETE FROM passages WHERE document_id=?", (document_id,))
             return bool(removed)
+
+    def versions(self, document_id):
+        """Return retained versions only while a current document exists."""
+        with self._connection() as db:
+            row = db.execute("SELECT payload FROM docs WHERE id=?", (document_id,)).fetchone()
+            if row is None:
+                return ()
+            active = self._unpack(row[0])
+            archived = db.execute(
+                "SELECT payload FROM document_versions WHERE document_id=? AND version<>? ORDER BY version",
+                (document_id, active.version),
+            ).fetchall()
+            return (active, *(self._unpack(item[0]) for item in archived))
+
+    def current_snapshot(self):
+        with self._connection() as db:
+            return db.execute("SELECT id,file_hash FROM docs ORDER BY id").fetchall()
 
     @staticmethod
     def snapshot(documents):
@@ -108,7 +141,7 @@ class Store:
         if any((c.document_id, c.version) not in source_versions for c in chunks):
             raise ValueError("Чанк принадлежит другой версии документа")
         configs = sorted({json.dumps(asdict(c.config), sort_keys=True) for c in chunks})
-        manifest = dict(schema=SCHEMA_VERSION, model=provider.model_id, revision=provider.revision,
+        manifest = dict(schema=1, model=provider.model_id, revision=provider.revision,
                         dimension=provider.dimension, chunks=[chunk.id for chunk in chunks],
                         configs=[json.loads(config) for config in configs],
                         documents=snapshot)

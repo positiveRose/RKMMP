@@ -19,6 +19,14 @@ def text(raw, doc_id=None):
     return load_document("../demo.txt", raw.encode(), doc_id)
 
 
+def test_load_preserves_extension_of_long_unicode_filename():
+    name = "План совещания № 1! " * 18 + ".txt"
+    doc = load_document(name, b"synthetic meeting")
+    assert len(doc.name) == 240
+    assert doc.name.endswith(".txt")
+    assert doc.text == "synthetic meeting"
+
+
 def test_load_txt_docx_and_dialogue():
     from docx import Document
 
@@ -254,26 +262,25 @@ def test_ragas_id_integration_when_installed():
     assert rows[1]["IDBasedContextRecall"]["value"] == pytest.approx(0.5)
 
 
-def test_streamlit_search_rerun_and_delete(tmp_path, monkeypatch):
+def test_streamlit_search_rerun_and_delete(tmp_path, monkeypatch, ui_rag_db):
     from streamlit.testing.v1 import AppTest
 
-    path = tmp_path / "ui.sqlite"
+    path = ui_rag_db
     store = Store(path)
-    monkeypatch.setenv("RKMMP_RAG_DB", str(path))
     monkeypatch.delenv("RKMMP_RAG_E5", raising=False)
     monkeypatch.delenv("RKMMP_RAG_GGUF", raising=False)
     ui = AppTest.from_file(Path(__file__).resolve().parents[1] / "rag_app.py").run()
     assert not ui.exception
     content = "Redis TTL пять минут".encode()
     ui.file_uploader[0].upload("demo.txt", content, "text/plain")
-    ui.button[0].click().run()
+    next(button for button in ui.button if button.label == "Индексировать").click().run()
     assert not ui.exception
     (doc,) = store.documents()
     ui.file_uploader[0].clear().upload("duplicate.txt", content, "text/plain")
-    ui.button[0].click().run()
+    next(button for button in ui.button if button.label == "Индексировать").click().run()
     assert store.documents() == (doc,)
     ui.text_input[0].set_value("Redis")
-    ui.button[-1].click().run()
+    next(button for button in ui.button if button.label == "Найти").click().run()
     assert not ui.exception
     assert any("Redis TTL" in item.value for item in ui.code)
     chunk, = split_document(doc, ChunkConfig("C1", 64, 12))
@@ -286,37 +293,36 @@ def test_streamlit_search_rerun_and_delete(tmp_path, monkeypatch):
     assert any("Redis TTL" in item.value for item in ui.code)
     ui.selectbox[0].set_value(doc.id)
     ui.file_uploader[0].clear().upload("revised.txt", "Redis TTL тридцать минут".encode(), "text/plain")
-    ui.button[0].click().run()
+    next(button for button in ui.button if button.label == "Индексировать").click().run()
     (revised,) = store.documents()
     assert revised.id == doc.id and revised.version != doc.version
     assert not any("Redis TTL пять минут" in item.value for item in ui.code)
     ui.selectbox[0].set_value(doc.id)
-    ui.button[1].click().run()
+    next(button for button in ui.button if button.label == "Удалить выбранный документ").click().run()
     assert not ui.exception
     assert not store.documents()
     assert not any("Redis TTL" in item.value for item in ui.code)
 
 
 
-def test_streamlit_empty_search_skips_generation_setup(tmp_path, monkeypatch):
+def test_streamlit_empty_search_skips_generation_setup(tmp_path, monkeypatch, ui_rag_db):
     from streamlit.testing.v1 import AppTest
 
-    path = tmp_path / "empty-search.sqlite"
+    path = ui_rag_db
     Store(path).put(load_document("fixture.txt", b"orchard evidence"))
-    monkeypatch.setenv("RKMMP_RAG_DB", str(path))
     monkeypatch.setenv("RKMMP_RAG_PROVIDER", "deepseek")
     monkeypatch.delenv("RKMMP_RAG_E5", raising=False)
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     ui = AppTest.from_file(Path(__file__).resolve().parents[1] / "rag_app.py").run()
     ui.text_input[0].set_value("unmatched")
     ui.checkbox[-2].check()
-    ui.button[-1].click().run()
+    next(button for button in ui.button if button.label == "Найти").click().run()
     assert len(ui.info) == 1
     assert not ui.error
     assert not ui.exception
 
     ui.checkbox[-1].check()
-    ui.button[-1].click().run()
+    next(button for button in ui.button if button.label == "Найти").click().run()
     assert len(ui.info) == 1
     assert not ui.error
     assert not ui.exception

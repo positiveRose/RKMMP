@@ -4,3 +4,6 @@ headless = true
 
 [browser]
 gatherUsageStats = false
+
+[global]
+minCachedMessageSize = 1073741824

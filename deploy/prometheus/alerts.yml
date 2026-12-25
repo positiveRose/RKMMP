@@ -1,0 +1,30 @@
+groups:
+  - name: rkmmp
+    rules:
+      - alert: RKMMPProcessUnavailable
+        expr: up{job=~"rkmmp_rag|rkmmp_audio|rkmmp_worker"} == 0
+        for: 2m
+      - alert: RKMMPWorkerHeartbeatMissing
+        expr: rkmmp_worker_available == 0
+        for: 2m
+      - alert: RKMMPQueueGrowing
+        expr: sum(rkmmp_queue_jobs{status=~"queued|retry_wait"}) >= 16
+        for: 5m
+      - alert: RKMMPQueueStalled
+        expr: rkmmp_queue_oldest_wait_seconds > 600
+        for: 3m
+      - alert: RKMMPDiskReserve
+        expr: rkmmp_queue_disk_free_bytes < rkmmp_queue_disk_reserve_bytes
+        for: 1m
+      - alert: RKMMPGeneratorCircuitOpen
+        expr: rkmmp_circuit_state{backend="deepseek"} == 1
+        for: 2m
+      - alert: RKMMPOperationErrors
+        expr: ((sum(increase(rkmmp_operations_total{status=~"error|timeout"}[10m])) / clamp_min(sum(increase(rkmmp_operations_total[10m])), 1)) > 0.1) and (sum(increase(rkmmp_operations_total[10m])) >= 20)
+        for: 3m
+      - alert: RKMMPOperationTimeouts
+        expr: sum(increase(rkmmp_timeouts_total[10m])) >= 5
+        for: 3m
+      - alert: RKMMPPersistentAudioFailures
+        expr: sum(increase(rkmmp_queue_events_total{status="failed"}[10m])) >= 3
+        for: 3m
