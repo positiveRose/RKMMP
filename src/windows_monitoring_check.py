@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+from src.child_environment import child_environment
 from time import monotonic, sleep, time
 from urllib.parse import urlencode
 from urllib.request import build_opener, ProxyHandler, Request, HTTPRedirectHandler
@@ -58,8 +59,10 @@ def check_prometheus(runtime,state,port):
         up=current('up{job=~"rkmmp_audio|rkmmp_rag|rkmmp_worker"}[2m]',port)
         if stable_targets(up, now=time()):
             summary = {"up": len(up), "consecutive_scrapes": 5}
-            if not worker or not active(worker):
-                return summary | {"queue_metric_verified": False}
+            if not worker:
+                return summary | {"queue_metric_verified": False, "mode": "external"}
+            if not active(worker):
+                raise RuntimeError("Managed worker stopped during verification")
             payload=request(worker["port"],"/metrics").decode("utf-8")
             found=re.search(r'^rkmmp_queue_events_total\{status="completed"\} ([0-9]+)$',payload,re.M)
             scraped=current('rkmmp_queue_events_total{status="completed"}',port)
@@ -134,7 +137,7 @@ def main():
         tool=installed(private_root(args.monitoring_root.absolute()),"prometheus")["promtool"]
         folder=ROOT/"deploy/prometheus"
         subprocess.run([str(tool),"test","rules","alerts.test.yml"],cwd=folder,
-                       capture_output=True,check=True,timeout=45)
+                       env=child_environment("promtool"),capture_output=True,check=True,timeout=45)
         result={"alert_rule_test":True,"prometheus":check_prometheus(runtime,state,prom["port"]),
                 "grafana":check_grafana(runtime,grafana["port"])}
     except (OSError,ValueError,RuntimeError,KeyError,TypeError,subprocess.SubprocessError) as error:

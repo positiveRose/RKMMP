@@ -247,7 +247,7 @@ def main():
             started=time.perf_counter()
             result=original_run(command,*call_args,**kwargs)
             current['stages'][stage]={'seconds':time.perf_counter()-started,'exit_code':result.returncode}
-            (current['folder']/(stage+'.log')).write_text(clean((result.stdout+result.stderr).decode('utf-8',errors='replace')),encoding='utf-8')
+            (current['folder']/(stage+'.log')).write_text(clean(((result.stdout or b"") + (result.stderr or b"")).decode('utf-8',errors='replace')),encoding='utf-8')
             return result
         return original_run(command,*call_args,**kwargs)
     def prepared(*args,**kwargs):

@@ -259,13 +259,19 @@ Copy-Item .env.example .env
 | `HF_TOKEN`, `HF_HOME`, `TORCH_HOME` | Доступ к модели и кеши. По умолчанию кеши под `data/cache/` или под выбранным `RKMMP_STORAGE` |
 | `FFMPEG_PATH` | Путь к исполняемому файлу FFmpeg |
 | `RKMMP_AUTH_MODE`, `RKMMP_AUTH_ROOT`, `RKMMP_OIDC_ISSUER` | Режим доступа, приватный абсолютный путь и issuer OIDC. См. [настройку доступа](docs/access.md) |
-| `RKMMP_RAG_DB` | Путь общего индекса для локальных сценариев и диагностики. Веб-интерфейс использует индекс владельца |
 | `RKMMP_RAG_E5`, `RKMMP_RAG_E5_DEVICE`, `RKMMP_E5_PYTHON` | Снимок E5, устройство (по умолчанию CPU) и отдельный Python для оценивания |
 | `RKMMP_RAG_PROVIDER`, `RKMMP_RAG_LLM_PORT` | `local` (по умолчанию) или `deepseek`. Локальный сервер слушает на `127.0.0.1`, порт по умолчанию `8080` |
 | `RKMMP_RAG_MODEL`, `DEEPSEEK_API_KEY`, `RKMMP_DEEPSEEK_POLICY`, `RKMMP_DEEPSEEK_LEDGER` | DeepSeek Flash, локальный ключ, JSON‑политика бюджета и отдельный журнал SQLite. См. [настройку генерации](docs/architecture.md#генерация) |
 | `RKMMP_STUDY_ARCHIVE`, `RKMMP_STUDY_CORPUS`, `RKMMP_CORPUS_TRANSFER_APPROVED` | Каталоги исследовательского архива и корпуса, а также флаг разрешения передачи материалов для корпусных сценариев |
 
 ### Запуск
+
+Для загрузки аудио в режиме OIDC после настройки доступа [инициализируйте очередь и запустите worker](docs/production.md). В отдельном терминале с тем же защищённым корнем выполните следующие команды.
+
+~~~powershell
+& $python -m src.job_worker --initialize
+& $python -m src.job_worker --export-queue
+~~~
 
 Веб-приложения требуют OIDC. Выполните [настройку доступа](docs/access.md) или включите локальный демонстрационный режим для чтения встроенных синтетических примеров. Откройте терминал в корне репозитория. При одновременной работе используйте два терминала и тот же интерпретатор Python из окружения.
 

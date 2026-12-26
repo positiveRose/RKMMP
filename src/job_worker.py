@@ -52,7 +52,7 @@ class Worker:
         if self.stop.is_set():
             return False
         self.queue.beat(self.id)
-        job = self.queue.claim(self.id)
+        job = self.queue.claim(self.id, cpu_only=self.cpu_only)
         if job is None:
             return False
         finished,interrupted=Event(),Event()
@@ -92,6 +92,9 @@ class Worker:
             self._failure(job,"io",True)
         except RuntimeError:
             self._failure(job,"worker",True)
+        except Exception:
+            # Isolate unexpected processor failures to this attempt without exposing input.
+            self._failure(job, "internal", False)
         finally:
             finished.set()
             thread.join(timeout=6)

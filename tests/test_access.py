@@ -423,3 +423,53 @@ def test_quarantine_copies_existing_version_history_once(subjects, tmp_path):
     assert count == 1 and assign(registry, snapshot, current.id, alpha.principal().id)
     assert RagWorkspace(alpha).versions(current.id) == (current, older)
     assert RagWorkspace(beta).versions(current.id) == ()
+
+
+@pytest.mark.parametrize("role_first", [True, False])
+def test_role_change_does_not_reverse_block(subjects, role_first):
+    registry, alpha, _, admin = subjects
+    key = alpha.principal().id
+    actions = [{"role": "ADMIN"}, {"active": False}]
+    for change in actions if role_first else reversed(actions):
+        registry.update(admin.identity, key, **change)
+    assert (key, "ADMIN", 0) in registry.users(admin.identity)
+    with pytest.raises(Denied):
+        alpha.principal()
+
+
+def test_revoked_during_parsing_cannot_publish(subjects, monkeypatch):
+    registry, alpha, _, admin = subjects
+    workspace = RagWorkspace(alpha)
+    key = alpha.principal().id
+
+    def parse(*args):
+        document = load_document(*args)
+        registry.update(admin.identity, key, active=False)
+        return document
+
+    monkeypatch.setattr("src.workspaces.load_document", parse)
+    with pytest.raises(Denied):
+        workspace.put("one.txt", b"fixture")
+    registry.update(admin.identity, key, active=True)
+    assert not workspace.documents()
+
+
+def test_reupload_after_replacement(subjects):
+    workspace = RagWorkspace(subjects[1])
+    first, _ = workspace.put("a.txt", b"first")
+    updated, _ = workspace.put("b.txt", b"second", first.id, first.version)
+    other, status = workspace.put("a.txt", b"first")
+    assert status == "added" and other.id != first.id
+    assert workspace.put("a.txt", b"first") == (other, "duplicate")
+    workspace.delete(other.id, other.version)
+    assert workspace.versions(first.id) == (updated, first)
+
+
+def test_manual_export_size_limit_preserves_previous_version(subjects, monkeypatch):
+    audio = AudioWorkspace(subjects[1])
+    folder = audio._folder("results")
+    original = export_documents(dialogue("fixture"), folder)["json"].parent.name
+    monkeypatch.setattr("src.workspaces.MAX_SESSION_EXPORT", (folder / original / "transcript.json").stat().st_size)
+    with pytest.raises(ValueError, match="delivery limit"):
+        audio.save(original, dialogue("fixture" * 1000))
+    assert [path.name for path in folder.iterdir()] == [original]

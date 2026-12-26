@@ -399,3 +399,20 @@ def test_dense_reuses_unchanged_passages_and_rejects_bad_blob(tmp_path):
         Store(store.path).dense_index(docs, chunks, provider)
     store.dense_index(docs, chunks, provider, rebuild=True)
     assert provider.inputs[-1] == ["red cherries"]
+
+
+@pytest.mark.parametrize("start,end", [(0, 0), ("nan", .8), (-2, -1), (2, 3), (1, .5)])
+def test_unusable_asr_interval_imported_without_timestamp(start, end):
+    from src.models import Dialogue
+
+    dialog = Dialogue("sample.wav", "ru", 1, "fixture", {}, [])
+    dialog.metadata["unaligned_asr"] = [dict(code="segment_time_invalid", start=start, end=end, text="sample")]
+    doc = load_document("dialogue.json", json.dumps(dialog.to_dict()).encode())
+    block, = doc.blocks
+    assert block.speaker == "UNKNOWN" and block.start_seconds is None and block.end_seconds is None
+
+
+def test_chunk_block_window_matches_reference():
+    doc = text("one two three\n\n" * 300)
+    for chunk in split_document(doc, ChunkConfig("C1", 64, 12)):
+        assert chunk.blocks == tuple(b for b in doc.blocks if b.start < chunk.end and b.end > chunk.start)

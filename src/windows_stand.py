@@ -9,6 +9,7 @@ import shutil
 import socket
 import sqlite3
 import subprocess
+from src.child_environment import child_environment, powershell
 import sys
 from time import monotonic, sleep
 import tomllib
@@ -93,6 +94,16 @@ def reachable(port, path):
         return False
 
 
+def web_readiness(port):
+    try:
+        state = json.loads(endpoint(port, "/ready")).get("status")
+        if state in {"healthy", "degraded"} and endpoint(port, "/metrics"):
+            return state
+    except (OSError, ValueError, AttributeError):
+        pass
+    return "unavailable"
+
+
 def migration_progress(log, offset):
     """Only count completed migrations written by this startup, never old log lines."""
     try:
@@ -140,8 +151,8 @@ def storage_warning(path):
         "([int]$r.FileSystemRights -band 7)){exit 3}};exit 0"
     )
     try:
-        result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
-                                env=dict(os.environ, RKMMP_ACL_TARGET=str(path)), timeout=10,
+        result = subprocess.run([powershell(), "-NoProfile", "-NonInteractive", "-Command", script],
+                                env=dict(child_environment("acl"), RKMMP_ACL_TARGET=str(path)), timeout=10,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired):
         return "Storage ACL could not be verified"
@@ -277,6 +288,7 @@ def prepare_apps(args, runtime, ports):
     worker = [sys.executable, "-B", "-m", "src.job_worker", "--export-queue"]
     if args.cpu_only:
         worker.append("--cpu-only")
+        env["RKMMP_AUDIO_CPU_ONLY"] = "1"
     entries.append(("worker", worker, env | {"RKMMP_METRICS_PORT": str(ports["worker"])},
                     (ports["worker"], "/ready")))
     for name in ("audio", "rag"):
@@ -318,14 +330,12 @@ class Managed:
         if stop.is_file():
             raise InterruptedError("Startup stopped")
         output = self.files.enter_context((self.runtime / "logs" / (name + ".log")).open("wb"))
-        env = dict(os.environ, TEMP=str(self.runtime / "tmp"), TMP=str(self.runtime / "tmp"),
-                   PYTHONDONTWRITEBYTECODE="1")
-        if name in {"prometheus","grafana"}:
-            for key in tuple(env):
-                if (key.startswith(("RKMMP_","GF_")) or
-                        key in {"DEEPSEEK_API_KEY","HF_TOKEN","HUGGING_FACE_HUB_TOKEN"}):
-                    env.pop(key)
+        env = dict(child_environment(name), TEMP=str(self.runtime / "tmp"),
+                   TMP=str(self.runtime / "tmp"), PYTHONDONTWRITEBYTECODE="1")
         env.update(variables)
+        if name in {"audio", "rag"}:
+            env["RKMMP_WEB_STOP_FILE"] = str(self.runtime / (self.state["token"] + "." + name + "-stop"))
+            self.state.setdefault("web_metrics", {})[name] = int(env["RKMMP_METRICS_PORT"])
         migration_log = None
         offset = 0
         if name == "grafana":
@@ -350,6 +360,10 @@ class Managed:
                 raise InterruptedError("Startup stopped")
             if monotonic() >= next_probe and reachable(*check):
                 if name != "grafana":
+                    if name in {"audio", "rag"}:
+                        status = web_readiness(self.state["web_metrics"][name])
+                        if status != "healthy":
+                            self.state["warnings"].append(f"{name}: exporter {status}")
                     return
                 healthy = True
                 from src.windows_monitoring_check import grafana_provisioned
@@ -399,6 +413,12 @@ class Managed:
                     child.wait(10)
                 except subprocess.TimeoutExpired:
                     pass
+            if name in {"audio", "rag"}:
+                write_atomic(self.runtime / (self.state["token"] + "." + name + "-stop"), b"stop")
+                try:
+                    child.wait(3)
+                except subprocess.TimeoutExpired:
+                    pass
             if child.poll() is None:
                 child.terminate()
             try:
@@ -409,7 +429,7 @@ class Managed:
 
 
 def supervise(args, runtime, token):
-    from src.windows_monitoring import monitor_services
+    from src.windows_monitoring import monitor_services, PrivateAclError
     with process_lock(runtime / "supervisor.lock"), ExitStack() as files:
         state = dict(pid=os.getpid(), created=fingerprint(os.getpid()), token=token,
                      phase="starting", profile=args.profile, services={}, warnings=[])
@@ -454,7 +474,7 @@ def supervise(args, runtime, token):
                     except InterruptedError:
                         raise
                     except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
-                        reason=str(error) if isinstance(error,RuntimeError) else type(error).__name__
+                        reason=str(error) if isinstance(error,(RuntimeError, PrivateAclError)) else type(error).__name__
                         state["warnings"].append(f"{name}: {reason}; see local configuration/log")
                         managed.stop([name])
             if not any(child.poll() is None for child in managed.children.values()):
@@ -508,7 +528,12 @@ def main():
                   "process_containment": state.get("process_containment", False)}
         for name, item in state.get("services",{}).items():
             owned = active(item)
-            report["services"][name] = dict(active=owned, ready=bool(owned and reachable(item["port"],item["probe"])))
+            ready = bool(owned and reachable(item["port"], item["probe"]))
+            report["services"][name] = dict(active=owned, ready=ready)
+            if name in {"audio", "rag"}:
+                port = state.get("web_metrics", {}).get(name)
+                status = web_readiness(port) if ready and port else "unavailable"
+                report["services"][name].update(web_ready=ready, exporter=status, ready=status == "healthy")
         print(json.dumps(report))
         return
     if args.action == "stop":
@@ -537,7 +562,7 @@ def main():
             return
         command=[sys.executable,"-B","-m","src.windows_stand","supervise",*sys.argv[2:],"--token",token]
         with (runtime/"supervisor.log").open("wb") as out:
-            subprocess.Popen(command,cwd=ROOT,stdout=out,stderr=subprocess.STDOUT,stdin=subprocess.DEVNULL,
+            subprocess.Popen(command,cwd=ROOT,env=child_environment("supervisor"),stdout=out,stderr=subprocess.STDOUT,stdin=subprocess.DEVNULL,
                              creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
         until=monotonic()+GROUP_READY_SECONDS
         while monotonic()<until:

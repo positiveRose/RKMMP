@@ -132,7 +132,7 @@ class DeepSeek:
             raise TimeoutError("Provider deadline")
         return bytes(data)
 
-    def complete(self, prompt, max_tokens, validator, scope):
+    def complete(self, prompt, max_tokens, validator, scope, *, authorize=None):
         if not 1 <= max_tokens <= self.max_output or self.count(prompt) > self.max_input:
             raise DeepSeekError("size", "Запрос превышает лимит DeepSeek")
         original = self.payload(prompt, max_tokens)
@@ -149,10 +149,22 @@ class DeepSeek:
             body = self.payload(prompt, max_tokens, repair=repair)
             if key in body.decode("utf-8") or key in prompt[0] or key in prompt[1]:
                 raise DeepSeekError("secret_in_input", "Запрос содержит секрет и заблокирован")
+            if authorize is not None:
+                authorize()
             attempt, cached = self.ledger.reserve(job, len(body) + FRAMING_ESTIMATE, max_tokens,
                                                   group=group, role=self.role)
             if cached is not None:
                 return validator(cached["content"]), cached
+            if authorize is not None:
+                try:
+                    authorize()
+                except Exception:
+                    # No HTTP attempt was made. Close the reservation before propagating denial.
+                    self.ledger.finish(attempt, "error", "access_denied")
+                    raise
+            if deadline is not None and monotonic() >= deadline:
+                self.ledger.finish(attempt, "error", "deadline_before_send")
+                raise DeepSeekError("timeout", "Provider deadline")
             request = Request(URL, data=body, headers={"Content-Type": "application/json; charset=utf-8",
                               "Accept": "application/json", "Authorization": "Bearer " + key})
             usage = None
@@ -180,7 +192,10 @@ class DeepSeek:
                 content = choice["message"]["content"]
                 if type(content) is not str or not content.strip():
                     raise ValueError("Пустой content")
-                if key in content or key in json.dumps(json_object(content), ensure_ascii=False):
+                decoded = json.dumps(json_object(content), ensure_ascii=False)
+                # JSON escapes can decode into lone surrogates that SQLite cannot store.
+                decoded.encode("utf-8")
+                if key in content or key in decoded:
                     raise DeepSeekError("secret_in_output", "DeepSeek вернул секрет. Ответ заблокирован")
                 if usage[1] > max_tokens:
                     raise DeepSeekError("usage_limit", "Usage выхода превысил лимит")
@@ -224,7 +239,8 @@ class DeepSeek:
 
 
 class DeepSeekBackend:
-    def __init__(self, client, scope):
+    def __init__(self, client, scope, *, authorize=None):
+        self.authorize = authorize
         self.client = client
         self.scope = scope
         # AnswerGenerator reserves output tokens separately. Our input unit is serialized bytes.
@@ -238,4 +254,4 @@ class DeepSeekBackend:
         return self.client.count(prompt)
 
     def generate_validated(self, prompt, max_tokens, validator):
-        return self.client.complete(prompt, max_tokens, validator, self.scope)
+        return self.client.complete(prompt, max_tokens, validator, self.scope, authorize=self.authorize)

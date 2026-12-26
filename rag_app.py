@@ -49,7 +49,7 @@ def cached_circuit(backend):
     return provider_circuit(backend)
 
 
-def deepseek_generator(owner):
+def deepseek_generator(owner, *, authorize=None):
     DeepSeek.require_key()
     policy_path = os.environ.get("RKMMP_DEEPSEEK_POLICY")
     ledger_path = os.environ.get("RKMMP_DEEPSEEK_LEDGER")
@@ -60,7 +60,7 @@ def deepseek_generator(owner):
                       connect_timeout=float(os.getenv("RKMMP_LLM_CONNECT_TIMEOUT","10")),
                       timeout=float(os.getenv("RKMMP_LLM_READ_TIMEOUT","60")),
                       deadline=float(os.getenv("RKMMP_LLM_DEADLINE","75")))
-    return AnswerGenerator(DeepSeekBackend(client, "streamlit-grounded-v1:" + owner), client.max_output)
+    return AnswerGenerator(DeepSeekBackend(client, "streamlit-grounded-v1:" + owner, authorize=authorize), client.max_output)
 
 
 def display_source(chunk, source_id=None):
@@ -205,7 +205,8 @@ def app():
                                 store.verify(snapshot)
                                 with observe("generation", backend=provider_name) as generation:
                                     if provider_name == "deepseek":
-                                        generator = deepseek_generator(access.principal().id)
+                                        generator = deepseek_generator(access.principal().id,
+                                                                       authorize=lambda: store.verify(snapshot))
                                     elif provider_name == "local":
                                         generator = cached_generator(int(generator_port))
                                     else:

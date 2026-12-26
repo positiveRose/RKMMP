@@ -2,6 +2,7 @@ from pathlib import Path
 import os
 import shutil
 import subprocess
+from src.child_environment import child_environment
 import uuid
 
 SUPPORTED = {'.wav', '.mp3', '.m4a', '.flac', '.mp4', '.mkv'}
@@ -45,9 +46,9 @@ def prepare_audio(source: Path, directory: Path, *, max_duration=None, runner=No
     try:
         if runner is None:
             done = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                  timeout=3600, check=False)
+                                  timeout=3600, check=False, env=child_environment("ffmpeg"))
         else:
-            done = runner(command, timeout=3600, check=False)
+            done = runner(command, timeout=3600, check=False, env=child_environment("ffmpeg"))
     except subprocess.TimeoutExpired as exc:
         target.unlink(missing_ok=True)
         raise RuntimeError('Превышено время преобразования FFmpeg (1 час).') from exc

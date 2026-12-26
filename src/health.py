@@ -27,11 +27,12 @@ def readiness(component, queue=None):
         with queue.accounts.connection() as db:
             if component in {"audio","worker"}:
                 queue.check_schema(db)
-                heartbeat,=db.execute("SELECT max(seen) FROM audio_workers").fetchone()
+                now = queue.clock()
+                heartbeat, = db.execute("SELECT max(seen) FROM audio_workers WHERE seen<=?", (now,)).fetchone()
         disk=queue.disk_free()
         if disk<queue.limits.reserve_mib*1024**2:
             return {"status":"unavailable","component":component,"storage":"low_space"}
-        if component in {"audio","worker"} and (heartbeat is None or queue.clock()-heartbeat>20):
+        if component in {"audio","worker"} and (heartbeat is None or now-heartbeat>20):
             return {"status":"degraded" if component=="audio" else "unavailable",
                     "component":component,"worker":"absent"}
         return {"status":"healthy","component":component,"storage":"ready"}
@@ -45,7 +46,7 @@ def queue_metrics(queue):
         db.execute("BEGIN")
         counts=dict(db.execute("SELECT status,count(*) FROM audio_jobs GROUP BY status"))
         oldest,=db.execute("SELECT min(created) FROM audio_jobs WHERE status IN ('queued','retry_wait')").fetchone()
-        age,=db.execute("SELECT max(seen) FROM audio_workers").fetchone()
+        age,=db.execute("SELECT max(seen) FROM audio_workers WHERE seen<=?", (now,)).fetchone()
         events=dict(db.execute("SELECT event,count FROM audio_events"))
         durations=db.execute("SELECT kind,bucket,count,total FROM audio_latency").fetchall()
 

@@ -3,6 +3,7 @@ import argparse
 from hashlib import file_digest
 from pathlib import Path
 from shutil import copyfileobj
+from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 
@@ -16,10 +17,17 @@ def prepare(archive: Path, destination: Path):
             raise ValueError("Expected the official PyTorch 2.11.0+cu128 CPython 3.12 Windows AMD64 wheel")
         source.seek(0)
         with ZipFile(source) as wheel:
-            destination.mkdir()
-            for name in DLLS:
-                with wheel.open("torch/lib/" + name) as member, (destination / name).open("xb") as target:
-                    copyfileobj(member, target)
+            if destination.exists():
+                raise FileExistsError(destination)
+            with TemporaryDirectory(dir=destination.parent) as tmp:
+                stage = Path(tmp) / "libraries"
+                stage.mkdir()
+                for name in DLLS:
+                    with wheel.open("torch/lib/" + name) as member, (stage / name).open("xb") as target:
+                        copyfileobj(member, target)
+                if destination.exists():
+                    raise FileExistsError(destination)
+                stage.rename(destination)
 
 
 if __name__ == "__main__":

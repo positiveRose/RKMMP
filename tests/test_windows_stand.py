@@ -260,3 +260,106 @@ def test_grafana_provisioning_validates_datasource_and_dashboard(tmp_path, monke
         checks.grafana_provisioned(tmp_path, 3000)
     with pytest.raises(TimeoutError):
         checks.grafana_provisioned(tmp_path, 3000, deadline=0)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows directory ACL")
+def test_acl_failure_redacts_diagnostics_and_limits_environment(tmp_path, monkeypatch, capsys):
+    import traceback
+
+    marker = "SYNTHETIC_ISOLATION_MARKER"
+    for name in ("DEEPSEEK_API_KEY", "HF_TOKEN", "GITHUB_TOKEN", "OTHER_PASSWORD"):
+        monkeypatch.setenv(name, marker)
+
+    def simulate(command, **options):
+        assert marker not in str(options["env"])
+        assert options["env"]["RKMMP_ACL_TARGET"] == str(tmp_path / "private")
+        return subprocess.CompletedProcess(command, 16, b"", marker.encode())
+
+    monkeypatch.setattr(monitoring.subprocess, "run", simulate)
+    with pytest.raises(PermissionError, match="apply") as caught:
+        monitoring.writable_private_folder(tmp_path / "private")
+    assert marker not in "".join(traceback.format_exception(caught.value))
+    assert marker not in str(capsys.readouterr())
+
+
+def test_compose_separates_log_paths_at_equal_pid():
+    import yaml
+
+    services = yaml.safe_load((stand.ROOT / "compose.yaml").read_text(encoding="utf-8"))["services"]
+    logs = [services[name]["environment"]["RKMMP_LOG_DIR"] for name in ("rag", "audio", "worker")]
+    assert len(set(logs)) == 3
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows directory ACL")
+def test_private_acl_is_inherited_and_reopen_is_read_only(tmp_path, monkeypatch):
+    from base64 import b64decode, b64encode
+    from src.child_environment import child_environment, powershell
+
+    directory = monitoring.writable_private_folder(tmp_path / "folder with spaces")
+    (directory / "child").mkdir()
+    (directory / "child" / "sample").touch()
+    check = """
+$ErrorActionPreference = 'Stop'
+$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+$type = [Security.Principal.SecurityIdentifier]
+foreach ($p in @($env:RKMMP_ACL_TARGET, ($env:RKMMP_ACL_TARGET + '\\child'),
+                ($env:RKMMP_ACL_TARGET + '\\child\\sample'))) {
+    $acl = Get-Acl -LiteralPath $p
+    $rules = @($acl.GetAccessRules($true, $true, $type))
+    if ($rules.Count -ne 1 -or !$rules[0].IdentityReference.Equals($sid) -or
+        $rules[0].FileSystemRights -ne 'FullControl' -or $rules[0].AccessControlType -ne 'Allow') { exit 1 }
+    if ($p -eq $env:RKMMP_ACL_TARGET) {
+        if (!$acl.AreAccessRulesProtected -or !$acl.GetOwner($type).Equals($sid)) { exit 2 }
+    } elseif (!$rules[0].IsInherited) { exit 3 }
+}
+"""
+    run = subprocess.run
+    result = run([powershell(), "-NoProfile", "-NonInteractive", "-Command", check],
+                 env=dict(child_environment("acl"), RKMMP_ACL_TARGET=str(directory)),
+                 capture_output=True, timeout=20)
+    assert result.returncode == 0
+
+    def reject_write(command, **kwargs):
+        script = b64decode(command[-1]).decode("utf-16-le")
+        assert "$stage = 16" in script
+        script = script.replace("$stage = 16", "exit 16")
+        return run([*command[:-1], b64encode(script.encode("utf-16-le")).decode()], **kwargs)
+
+    monkeypatch.setattr(monitoring.subprocess, "run", reject_write)
+    assert monitoring.writable_private_folder(directory) == directory
+
+
+def test_stopped_internal_worker_fails_validation(monkeypatch, tmp_path):
+    from src import windows_monitoring_check as check
+
+    monkeypatch.setattr(check, "current", lambda *_: [])
+    monkeypatch.setattr(check, "stable_targets", lambda *a, **k: True)
+    monkeypatch.setattr(check, "active", lambda _: False)
+    with pytest.raises(RuntimeError, match="stopped"):
+        check.check_prometheus(tmp_path, {"services": {"worker": {"port": 9466}}}, 9090)
+    assert check.check_prometheus(tmp_path, {"services": {}}, 9090)["mode"] == "external"
+
+
+def test_web_readiness_distinguishes_exporter_failure(monkeypatch):
+    monkeypatch.setattr(stand, "endpoint", lambda *_: b'{"status":"degraded"}')
+    assert stand.web_readiness(9464) == "degraded"
+
+    def reject(*args):
+        raise ConnectionRefusedError()
+
+    monkeypatch.setattr(stand, "endpoint", reject)
+    assert stand.web_readiness(9464) == "unavailable"
+
+
+def test_child_environment_is_scoped(monkeypatch):
+    from src.child_environment import child_environment
+
+    marker = "SYNTHETIC_ISOLATION_MARKER"
+    for key in ("HF_TOKEN", "DEEPSEEK_API_KEY", "GITHUB_TOKEN", "UNRELATED_PASSWORD"):
+        monkeypatch.setenv(key, marker)
+    for name in ("acl", "audio", "ffmpeg", "promtool", "prometheus", "grafana", "transcription", "inference"):
+        assert marker not in child_environment(name).values()
+    for name in ("worker", "diarization", "rag"):
+        env = child_environment(name)
+        assert [k for k, v in env.items() if v == marker] == [
+            "DEEPSEEK_API_KEY" if name == "rag" else "HF_TOKEN"]

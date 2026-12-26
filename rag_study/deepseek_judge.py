@@ -10,7 +10,7 @@ from tempfile import TemporaryFile
 from threading import Lock, Thread
 from time import perf_counter
 
-from rag_study.judge_embeddings import E5_PYTHON, READY
+from rag_study.judge_embeddings import E5_PATH, E5_PYTHON, READY
 from rag_study.ragas_adapter import LLM_FIELDS, require_version
 from src.rag.deepseek import DeepSeekError
 from src.rag.external_budget import BudgetError
@@ -44,7 +44,9 @@ def e5_worker(stderr):
                "rag_study.judge_embeddings", "--ready"]
     replies = Queue()
     gate = Lock()
-    env = {key: value for key, value in os.environ.items() if key != "DEEPSEEK_API_KEY"}
+    from src.child_environment import child_environment
+    env = child_environment("inference")
+    env["RKMMP_RAG_E5"] = str(E5_PATH)
     try:
         worker = Popen(command, stdin=PIPE, stdout=PIPE, stderr=stderr,
                        encoding="utf-8", bufsize=1, env=env)

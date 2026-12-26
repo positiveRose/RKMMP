@@ -34,6 +34,7 @@ _AUDIO = (1, 5, 15, 30, 60, 120, 300, 600, 1800, 3600)
 _RATIO = (.025, .05, .1, .25, .5, 1, 2, 4)
 _DEFINITIONS = {
     # public name: type, label names, description, histogram buckets
+    "log_write_failures_total": ("counter", (), "Log sink failures during setup, write or rotation", ()),
     "log_events_dropped_total": ("counter", (), "Log events dropped when the local queue is full", ()),
     "authentication_attempts_total": ("counter", (), "Explicit OIDC login requests", ()),
     "authentication_failures_total": ("counter", ("error_type",), "Observed sign-in failures", ()),
@@ -165,10 +166,17 @@ def error_type(error):
     return "internal"
 
 
+def _count_log_failure():
+    # Keep the failure path independent of the logger and the queue.
+    if enabled():
+        with _registry.lock:
+            _registry.add("log_write_failures_total", ())
+
+
 class _PrivateLogHandler(RotatingFileHandler):
     def handleError(self, record):
         # The logging default could print a filesystem exception and path.
-        pass
+        _count_log_failure()
 
 
 @lru_cache(maxsize=1)
@@ -205,14 +213,15 @@ def _write_logs():
             _log.log(getattr(logging, event["level"]),
                      json.dumps(event, separators=(",", ":"), allow_nan=False))
         except Exception:
-            pass
+            _count_log_failure()
         finally:
             _log_queue.task_done()
 
 
 def _stop_logging():
-    if _log_thread is not None:
+    with _runtime_lock:
         _log_stop.set()
+    if _log_thread is not None:
         _log_thread.join(timeout=2)
 
 
@@ -231,7 +240,11 @@ def _log_event(operation, stage, backend, status, failure, elapsed, directory):
                      event="operation_finished", component="rkmmp", operation=operation,
                      duration_ms=round(elapsed * 1000, 3), status=status, error_type=failure,
                      correlation_id=_context.get(), stage=stage, backend=backend)
-        _log_queue.put_nowait((directory, event, os.getenv("RKMMP_LOG_LEVEL", "").upper() == "DEBUG"))
+        with _runtime_lock:
+            if _log_stop.is_set():
+                _count_log_failure()
+                return
+            _log_queue.put_nowait((directory, event, os.getenv("RKMMP_LOG_LEVEL", "").upper() == "DEBUG"))
     except Full:
         try:
             if enabled():

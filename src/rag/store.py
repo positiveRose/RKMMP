@@ -1,9 +1,10 @@
 """SQLite stores a complete document version and publishes dense vectors atomically."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, replace
 import json
 from pathlib import Path
 import sqlite3
+from uuid import uuid4
 
 from src.rag.documents import Block, Document, digest, safe_name
 from src.rag.search import Dense, checked_vectors
@@ -12,7 +13,8 @@ SCHEMA_VERSION = 2
 
 
 class Store:
-    def __init__(self, path, *, guard=None):
+    def __init__(self, path, *, guard=None, authorize_write=nullcontext):
+        self._authorize_write = authorize_write
         self.path = Path(path)
         self._guard = guard
         if self._guard:
@@ -47,7 +49,8 @@ class Store:
         try:
             if write:
                 db.execute("BEGIN IMMEDIATE")
-            with db:
+            # Hold the account lock through commit, never during embedding or parsing.
+            with (self._authorize_write() if write else nullcontext()), db:
                 yield db
         finally:
             db.close()
@@ -76,6 +79,10 @@ class Store:
                     raise ValueError("Эти байты уже принадлежат другому документу")
                 return existing, "duplicate"
             prior = db.execute("SELECT file_hash,payload FROM docs WHERE id=?", (document.id,)).fetchone()
+            if prior and replace_version is None and document.id == document.file_hash:
+                # The original bytes can be imported again after a replacement.
+                document = replace(document, id=uuid4().hex)
+                prior = None
             if (prior[0] if prior else None) != replace_version:
                 raise ValueError("Версия изменилась. Обновите список документов.")
             if prior:

@@ -106,6 +106,8 @@ def test_log_rotation_and_unavailable_destination_does_not_break_operation(regis
             assert True
         telemetry._log_queue.join()
         assert registry.series["operations_total", ("store", "success")] == 10
+        assert registry.series["log_write_failures_total", ()] == 1
+        assert ("log_events_dropped_total", ()) not in registry.series
     finally:
         for active in telemetry._log.handlers[:]:
             telemetry._log.removeHandler(active)
@@ -361,3 +363,41 @@ def test_standalone_worker_discards_unused_diagnostics(tmp_path, monkeypatch):
     monkeypatch.setattr("src.pipeline.subprocess.run", simulate)
     with pytest.raises(WorkerFailure):
         run_stage("transcription", "fixture.wav", Settings(device="cpu"), tmp_path, [])
+
+
+def test_log_rotation_failure_is_counted_once(registry, monkeypatch, tmp_path, capsys):
+    marker = "SYNTHETIC_ISOLATION_MARKER"
+    monkeypatch.setenv("RKMMP_LOG_DIR", str(tmp_path))
+    handler = telemetry._handler(str(tmp_path))
+
+    def error(*args):
+        raise OSError(marker)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(handler, "shouldRollover", error)
+        with telemetry.observe("store"):
+            pass
+        telemetry._log_queue.join()
+    assert registry.series["log_write_failures_total", ()] == 1
+    with telemetry.observe("store"):
+        pass
+    telemetry._log_queue.join()
+    assert marker not in registry.render() + str(capsys.readouterr())
+    assert marker not in next(tmp_path.glob("*.jsonl")).read_text(encoding="utf-8")
+
+
+def test_worker_environment_does_not_include_unrelated_credentials(tmp_path, monkeypatch):
+    from src.pipeline import WorkerFailure, run_stage
+
+    marker = "SYNTHETIC_ISOLATION_MARKER"
+    monkeypatch.setenv("DEEPSEEK_API_KEY", marker)
+    monkeypatch.setenv("GITHUB_TOKEN", marker)
+    monkeypatch.setenv("HF_TOKEN", marker)
+    monkeypatch.setenv("RKMMP_DEEPSEEK_LEDGER", marker)
+
+    def simulate(command, **kwargs):
+        assert marker not in str(kwargs["env"])
+        return subprocess.CompletedProcess(command, 1)
+
+    with pytest.raises(WorkerFailure):
+        run_stage("transcription", "fixture.wav", Settings(device="cpu"), tmp_path, [], runner=simulate)

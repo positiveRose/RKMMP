@@ -55,18 +55,37 @@ def profile(root, device, suffix):
 
 
 def app_test(root):
+    from time import time
+    from unittest.mock import patch
+    from src import streamlit_auth
+    from src.access import Accounts, Access, Identity, private_root
+    from src.workspaces import RagWorkspace
+
+    private = private_root(root.resolve() / "streamlit_e5_private")
+    private.mkdir(mode=0o700, exist_ok=False)
+    issuer = "https://issuer.example.invalid"
+    registry = Accounts(private, initialize=True)
+    registry.bootstrap(issuer, "fixture")
+    now = time()
+    identity = Identity.from_claims(dict(iss=issuer, sub="fixture", iat=now - 1, exp=now + 600), issuer)
+    store = RagWorkspace(Access(registry, identity))
+    settings = dict(RKMMP_AUTH_MODE="oidc", RKMMP_AUTH_ROOT=str(private),
+                    RKMMP_OIDC_ISSUER=issuer, RKMMP_RAG_E5=str(MODEL),
+                    RKMMP_RAG_E5_DEVICE="cpu", RKMMP_RAG_PROVIDER="local",
+                    RKMMP_RAG_LLM_PORT="65534")
+    with patch.dict(os.environ, settings), patch.object(streamlit_auth, "oidc_configured", return_value=True), \
+            patch.object(streamlit_auth, "session_identity", return_value=identity):
+        _exercise_app(root, store)
+
+
+def _exercise_app(root, store):
     from io import BytesIO
     import json
     from docx import Document
     from streamlit.testing.v1 import AppTest
     from src.rag.search import ChunkConfig, split_document
-    from src.rag.store import Store
 
-    path = root / "streamlit_e5.sqlite"
-    assert not path.exists()
-    store = Store(path)
-    os.environ.update(RKMMP_RAG_DB=str(path), RKMMP_RAG_E5=str(MODEL), RKMMP_RAG_E5_DEVICE="cpu")
-    os.environ["RKMMP_RAG_LLM_PORT"] = "65534"
+    path = store.store.path
     ui = AppTest.from_file(str(Path("rag_app.py").resolve()), default_timeout=45).run()
     assert not ui.exception
     by_label = lambda widgets, label: next(widget for widget in widgets if widget.label == label)

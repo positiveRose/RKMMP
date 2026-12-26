@@ -16,9 +16,16 @@ def main():
         lock = process_lock(Path(gpu), timeout=14400)
     else:
         lock = nullcontext()
+    # This entry point runs in a dedicated subprocess. Keep the CUDA lock open
+    # until interpreter shutdown, including serialization and failure handling.
+    if device == "cuda" and gpu and __name__ == "__main__":
+        global _gpu_slot
+        _gpu_slot = lock
+        lock.__enter__()
+        lock = nullcontext()
     with lock:
         result = infer(stage, audio, settings, device)
-    publish(result, Path(result_path))
+        publish(result, Path(result_path))
 
 
 def infer(stage, audio, settings, device):

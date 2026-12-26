@@ -193,3 +193,39 @@ def test_provider_body_deadline_uses_controlled_monotonic_time(monkeypatch):
             return b"x"
     with pytest.raises(TimeoutError):
         DeepSeek(None,deadline=3)._body(Slow(),3.)
+
+
+def test_future_heartbeat_cannot_hide_live_worker(ui_auth, monkeypatch):
+    accounts, _, _ = ui_auth
+    clock = [1000]
+    queue = AudioQueue(accounts, clock=lambda: clock[0])
+    queue.initialize()
+    monkeypatch.setattr(queue, "disk_free", lambda: 10**12)
+    queue.beat("future")
+    clock[0] = 900
+    assert readiness("worker", queue)["status"] == "unavailable"
+    queue.beat("current")
+    assert readiness("worker", queue)["status"] == "healthy"
+    assert "rkmmp_worker_available 1" in queue_metrics(queue)
+
+
+def test_backup_checks_job_source_against_queue(ui_auth, tmp_path, monkeypatch):
+    accounts, identity, _ = ui_auth
+    queue = AudioQueue(accounts)
+    queue.initialize()
+    monkeypatch.setattr(queue, "disk_free", lambda: 10**12)
+    queue.submit(identity("alpha"), "fixture.wav", b"synthetic", Settings())
+    next(accounts.root.glob("users/*/jobs/*/source.wav")).write_bytes(b"damaged")
+    with pytest.raises(ValueError, match="checksum"):
+        backup(accounts.root, tmp_path / "backup")
+
+
+@pytest.mark.parametrize("folder_name", [".legacy", "rkmm_stage1_meeting"])
+def test_backup_includes_legacy_dot_export(ui_auth, tmp_path, folder_name):
+    accounts, identity, _ = ui_auth
+    home = Access(accounts, identity("alpha")).directory()
+    folder = home / "results" / folder_name
+    folder.mkdir(parents=True)
+    (folder / "transcript.txt").write_bytes(b"fixture")
+    manifest = backup(accounts.root, tmp_path / "backup")
+    assert any(path.endswith(f"/{folder_name}/transcript.txt") for path in manifest["files"])

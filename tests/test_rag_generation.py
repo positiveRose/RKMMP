@@ -194,3 +194,16 @@ def test_streamlit_explicit_generation_and_rerun(monkeypatch, tmp_path, ui_rag_d
     assert any("[S1]" in text.value for text in ui.markdown)
     ui.run()
     assert not ui.exception and len(calls) == 1
+
+
+def test_conflicting_claims_need_distinct_source_sets():
+    from types import SimpleNamespace
+    from src.rag.answers import parse_grounded
+
+    context = SimpleNamespace(sources={"S1": "a", "S2": "b"})
+    claims = [dict(text="first", source_ids=["S1", "S2"]), dict(text="second", source_ids=["S2", "S1"])]
+    result = dict(status="conflicting", claims=claims, missing=[])
+    with pytest.raises(ValueError):
+        parse_grounded(json.dumps(result), context)
+    claims[1]["source_ids"] = ["S2"]
+    assert parse_grounded(json.dumps(result), context).status == "conflicting"

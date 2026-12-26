@@ -26,12 +26,19 @@ x-app: &application
 services:
   rag:
     <<: *application
+    environment:
+      <<: *environment
+      RKMMP_LOG_DIR: /var/lib/rkmmp/logs/rag
     ports: ["127.0.0.1:8502:8501"]
     volumes:
       - private:/var/lib/rkmmp
       - ${RKMMP_RAG_SECRETS_FILE:-./.streamlit/oidc.example.toml}:/app/.streamlit/secrets.toml:ro
   audio:
     <<: *application
+    environment:
+      <<: *environment
+      RKMMP_LOG_DIR: /var/lib/rkmmp/logs/audio
+      RKMMP_AUDIO_CPU_ONLY: "1"
     profiles: [speech]
     ports: ["127.0.0.1:8501:8501"]
     command: ["python", "-m", "src.web_service", "audio", "--server.address=0.0.0.0"]
@@ -46,6 +53,7 @@ services:
     stop_grace_period: 20s
     environment:
       <<: *environment
+      RKMMP_LOG_DIR: /var/lib/rkmmp/logs/worker
       HF_HOME: /var/lib/rkmmp/model-cache
       HF_HUB_OFFLINE: "1"
       TRANSFORMERS_OFFLINE: "1"

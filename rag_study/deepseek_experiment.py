@@ -486,7 +486,9 @@ def aggregate(args, plan, ledger):
             for name in HUMAN_FIELDS
         }
         for name in MAX_CALLS:
-            files = sorted((root / "judge" / name).glob(f"*/*_{condition}.json"))
+            complete = getattr(args, "complete_factual_response", False) and name == "FactualCorrectness"
+            segment = name + "-complete" if complete else name
+            files = sorted((root / "judge" / segment).glob(f"*/*_{condition}.json"))
             repeats = {}
             by_question = {}
             for repeat in sorted({file.parent.name for file in files}, key=int):
@@ -500,6 +502,7 @@ def aggregate(args, plan, ledger):
                                 calibration=calibration_checks(group, name, by_question)
                                 if condition == "calibration" else None)
         report[condition] = scored
+    report["complete_factual_response"] = getattr(args, "complete_factual_response", False)
     report["ledger_experiment"] = ledger.summary(plan["experiment_id"]) if ledger and ledger.path.exists() else []
     report["ledger_all_jobs"] = ledger.summary() if ledger and ledger.path.exists() else []
     write(root / "aggregate.json", report)

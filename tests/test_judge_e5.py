@@ -18,6 +18,7 @@ def worker_script(monkeypatch):
         def start(command, **kwargs):
             assert command[-1] == "--ready"
             assert "DEEPSEEK_API_KEY" not in kwargs["env"]
+            assert kwargs["env"]["RKMMP_RAG_E5"] == str(deepseek_judge.E5_PATH)
             worker = launch([sys.executable, "-I", "-B", "-X", "utf8", "-c", script], **kwargs)
             children.append(worker)
             return worker

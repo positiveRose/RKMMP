@@ -3,12 +3,14 @@ from pathlib import Path
 import json
 import os
 import subprocess
+from src.child_environment import child_environment
 import sys
 import tempfile
 import importlib.metadata
 import uuid
 from config import ROOT, Settings, OUTPUTS
 from src.audio_processor import prepare_audio
+from src.audio_checkpoint import MAX_SESSION_EXPORT
 from src.alignment import align, normalize_speakers, overlapping_intervals
 from src.models import Dialogue, TranscriptSegment, Turn, Word
 from src.document_export import export_documents
@@ -30,7 +32,7 @@ def run_stage(stage, audio, settings, work, warnings, *, runner=None, gpu_lock=N
             device_fallback(stage)
         result_path = work / f'{stage}_{device}.json'
         command = [sys.executable, '-m', 'src.worker', stage, str(audio), str(config_path), str(result_path), device]
-        env = dict(os.environ, PYTHONIOENCODING='utf-8')
+        env = dict(child_environment(stage), PYTHONIOENCODING='utf-8')
         if gpu_lock and device == "cuda":
             env["RKMMP_JOB_GPU_LOCK"] = str(gpu_lock)
         try:
@@ -52,6 +54,8 @@ def run_stage(stage, audio, settings, work, warnings, *, runner=None, gpu_lock=N
             errors.append(f'{stage}/{device}: превышено время ожидания (4 ч).')
         except WorkerFailure as error:
             errors.append(str(error))
+        except TimeoutError:
+            raise
         except OSError:
             errors.append(f'{stage}/{device}: запуск процесса недоступен.')
         else:
@@ -78,7 +82,26 @@ def _process_recording(source, settings, progress, source_name, measurement, out
         'source_name': source_name or Path(source).name, 'settings': settings.to_dict()},
         ensure_ascii=False, allow_nan=False, indent=2), encoding='utf-8')
     # Stages run sequentially in separate processes. A process exits before the next model loads.
-    stage = execution.stage if execution else lambda name, fn: fn()
+    def stage(name, fn, *, validate=None):
+        if execution:
+            return execution.stage(name, fn, validate=validate)
+        return fn()
+
+    def model_stage(name, required):
+        def run():
+            first = len(warnings)
+            result = run_stage(name, audio, settings, archive, warnings, **options)
+            if execution:
+                result["_stage_warnings"] = warnings[first:]
+            return result
+
+        def valid(result):
+            return isinstance(result, dict) and required <= result.keys()
+
+        result = stage(name, run, validate=valid)
+        if execution and name in execution.reused:
+            warnings.extend(result.get("_stage_warnings", ()))
+        return result
     options = dict(runner=execution.run, gpu_lock=execution.gpu_lock) if execution else {}
     with tempfile.TemporaryDirectory(prefix='rkmm_stage1_', dir=temporary_dir) as temporary:
         work = Path(temporary)
@@ -91,10 +114,10 @@ def _process_recording(source, settings, progress, source_name, measurement, out
                 audio, duration = prepare_audio(source, work)
         measurement.audio(duration)
         progress(15, 'Акустическая диаризация Community-1')
-        diar = stage('diarization', lambda: run_stage('diarization', audio, settings, archive, warnings, **options))
+        diar = model_stage('diarization', {'regular', 'exclusive', 'device'})
         regular, exclusive, speakers = normalize_speakers([Turn(**t) for t in diar['regular']], [Turn(**t) for t in diar['exclusive']])
         progress(50, 'Распознавание русской речи faster-whisper')
-        transcription = stage('transcription', lambda: run_stage('transcription', audio, settings, archive, warnings, **options))
+        transcription = model_stage('transcription', {'segments', 'language', 'device', 'compute_type'})
         progress(85, 'Сопоставление слов и говорящих')
 
         def aligned_dialogue():
@@ -123,6 +146,10 @@ def _process_recording(source, settings, progress, source_name, measurement, out
         dialogue = Dialogue.from_dict(stage('alignment', aligned_dialogue))
         progress(95, 'Создание DOCX, TXT и JSON')
         with observe('audio', stage='export', device='cpu'):
-            paths = execution.export(lambda: export_documents(dialogue, output_dir)) if execution else export_documents(dialogue, output_dir)
+            limit = MAX_SESSION_EXPORT if execution or temporary_dir else None
+            def export():
+                return export_documents(dialogue, output_dir, max_bytes=limit)
+
+            paths = execution.export(export) if execution else export()
         progress(100, 'Обработка завершена')
         return dialogue, paths

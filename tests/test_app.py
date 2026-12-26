@@ -43,6 +43,6 @@ def test_unaligned_asr_is_visible_without_false_no_speech(ui_access):
     app.session_state['revision'] = 'unaligned'
     app.run(timeout=30)
     assert not app.exception
-    assert any('Да, макет.' in item.value for item in app.markdown)
+    assert any('Да, макет.' in item.value for item in app.text)
     assert not any(item.value == 'Речь не распознана.' for item in app.info)
     assert any('без пригодных временных меток' in item.value for item in app.warning)

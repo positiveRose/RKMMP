@@ -12,6 +12,7 @@ from src.access import private_path
 from src.audio_jobs import LeaseLost, sync_directory
 
 FORMATS = ("txt", "docx", "json")
+MAX_SESSION_EXPORT = 24 * 1024**2
 FORMAT_VERSION = 1
 _MODEL_PACKAGES = ("faster-whisper", "pyannote.audio", "ctranslate2", "torch")
 _STAGES = {"prepare":5, "diarization":15, "transcription":50, "alignment":85, "export":95}
@@ -157,14 +158,17 @@ class Execution:
         self.queue.checkpoint(self.job,name,digest)
         self.parent = digest
 
-    def stage(self, name, function):
+    def stage(self, name, function, *, validate=None):
         self._begin(name)
         saved = self._read(name)
-        if saved is not None and type(saved[1]) is dict:
+        if (saved is not None and type(saved[1]) is dict
+                and (validate is None or validate(saved[1]))):
             _, value, self.parent = saved
             self.reused.append(name)
             return value
         value = function()
+        if validate is not None and not validate(value):
+            raise ValueError("Invalid stage output")
         self._publish(name,value)
         return value
 
@@ -198,7 +202,8 @@ class Execution:
             generation,value,digest = saved
             try:
                 paths = artifact_files(self.queue,self.job,generation,value["folder"])
-                if all(checksum(path)==value["digests"][ext] for ext,path in paths.items()):
+                if all(path.stat().st_size <= MAX_SESSION_EXPORT and
+                       checksum(path)==value["digests"][ext] for ext,path in paths.items()):
                     self.parent = digest
                     self.reused.append("export")
                     self.export_reference = (generation,value["folder"])
@@ -210,6 +215,8 @@ class Execution:
         checked = artifact_files(self.queue,self.job,self.job.generation,folder)
         if paths != checked:
             raise ValueError("Export path mismatch")
+        if any(path.stat().st_size > MAX_SESSION_EXPORT for path in checked.values()):
+            raise ValueError("Export exceeds the web delivery limit")
         for path in checked.values():
             with path.open("rb+") as file:
                 os.fsync(file.fileno())

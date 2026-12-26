@@ -143,7 +143,7 @@ def _admin(access):
         with st.sidebar.expander("Управление пользователями"):
             issuer = access.identity.issuer
             subjects = registry.users(access.identity)
-            by_id = {key: (role, bool(active)) for key, role, active in subjects}
+            keys = [key for key, _, _ in subjects]
             with st.form("_accounts_create", clear_on_submit=True):
                 subject = st.text_input("OIDC subject", max_chars=255)
                 role = st.selectbox("Роль новой учётной записи", ("USER", "ADMIN"))
@@ -151,16 +151,14 @@ def _admin(access):
                     registry.add(access.identity, issuer, subject, role)
                     st.rerun()
             with st.form("_accounts_change"):
-                key = st.selectbox("Внутренний ID учётной записи", list(by_id))
+                key = st.selectbox("Внутренний ID учётной записи", keys)
                 action = st.selectbox("Действие", ("Сменить роль на USER", "Сменить роль на ADMIN",
                                                    "Заблокировать", "Разблокировать"))
                 if st.form_submit_button("Применить"):
-                    role, active = by_id[key]
                     if action.startswith("Сменить"):
-                        role = action.rsplit(" ", 1)[-1]
+                        registry.update(access.identity, key, role=action.rsplit(" ", 1)[-1])
                     else:
-                        active = action == "Разблокировать"
-                    registry.update(access.identity, key, role=role, active=active)
+                        registry.update(access.identity, key, active=action == "Разблокировать")
                     st.rerun()
             if st.checkbox("Показать последние административные события", key="_audit"):
                 columns = ("UTC", "Исполнитель", "Учётная запись", "Действие", "Результат", "Корреляция")

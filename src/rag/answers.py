@@ -209,7 +209,7 @@ def parse_grounded(raw, context):
             or (status == "insufficient") != (not claims)
             or (status in ("partial", "insufficient") and not missing)
             or (status == "answered" and missing)
-            or (status == "conflicting" and (len(claims) < 2 or len(cited) < 2))):
+            or (status == "conflicting" and len({frozenset(ids) for _, ids in checked}) < 2)):
         raise ValueError("Статус, тезисы и пробелы не согласованы")
     if missing:
         lines.append("В переданном контексте не установлено: " + "; ".join(missing))

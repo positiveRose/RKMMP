@@ -254,3 +254,55 @@ def test_ffmpeg_rejects_audio_above_configured_duration(tmp_path):
     with pytest.raises(ValueError,match="длительность"):
         prepare_audio(source,tmp_path/"work",max_duration=1)
     assert not list((tmp_path/"work").glob("*.wav"))
+
+
+def test_cpu_worker_does_not_consume_cuda_job(queue, monkeypatch):
+    q, identity, clock = queue
+    monkeypatch.setattr(q, "disk_free", lambda: 10**12)
+    user = identity("alpha")
+    first = q.submit(user, "sample.wav", b"fixture", Settings(device="cuda"))
+    clock[0] += 1
+    second = input_job(q, user)
+    assert q.claim("cpu", cpu_only=True).id == second
+    assert q.get(user, first).status == "queued"
+
+
+def test_slow_source_write_does_not_block_heartbeat(queue, monkeypatch):
+    q, identity, _ = queue
+    monkeypatch.setattr(q, "disk_free", lambda: 10**12)
+    monkeypatch.setattr("src.audio_jobs.os.fsync", lambda _: q.beat("during-write"))
+    assert input_job(q, identity("alpha"))
+
+
+def test_export_limit_prevents_unreadable_publication(queue, monkeypatch):
+    q, identity, _ = queue
+    monkeypatch.setattr(q, "disk_free", lambda: 10**12)
+    user = identity("alpha")
+    key = input_job(q, user)
+    monkeypatch.setattr("src.audio_checkpoint.MAX_SESSION_EXPORT", 1)
+
+    def processor(*args, execution, output_dir, **kwargs):
+        execution.export(lambda: export_documents(transcript(), output_dir))
+
+    assert Worker(q, processor=processor).run_one()
+    assert q.get(user, key).status == "failed"
+    assert q.get(user, key).result is None
+
+
+def test_cpu_only_stand_rejects_cuda_admission(queue, monkeypatch):
+    q, identity, _ = queue
+    monkeypatch.setenv("RKMMP_AUDIO_CPU_ONLY", "1")
+    with pytest.raises(JobRejected, match="config"):
+        q.submit(identity("alpha"), "fixture.wav", b"fixture", Settings(device="cuda"))
+
+
+def test_invalid_checkpoint_is_not_reused(queue, monkeypatch):
+    q, identity, clock = queue
+    monkeypatch.setattr(q, "disk_free", lambda: 10**12)
+    input_job(q, identity("alpha"))
+    attempt = Execution(q, q.claim("first"), Event())
+    attempt.stage("diarization", lambda: {})
+    clock[0] += 4
+    resumed = Execution(q, q.claim("other"), Event())
+    assert resumed.stage("diarization", lambda: {"regular": []}, validate=lambda x: "regular" in x) == {"regular": []}
+    assert not resumed.reused

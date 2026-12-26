@@ -1,4 +1,5 @@
 """Owner-scoped web application storage. CLI and research entry points use their own paths."""
+from contextlib import contextmanager
 import json
 import sqlite3
 from pathlib import Path
@@ -6,7 +7,7 @@ from uuid import uuid4
 
 from src.access import ID, Denied, forbid, private_path, private_sqlite
 from src.audio_jobs import AudioQueue, JobRejected
-from src.audio_checkpoint import artifact_files
+from src.audio_checkpoint import artifact_files, MAX_SESSION_EXPORT
 from src.audio_processor import SUPPORTED
 from src.document_export import export_documents
 from src.models import Dialogue
@@ -19,13 +20,24 @@ from src.rag.store import Store
 CONFIG = ChunkConfig("C1", 64, 12)
 FORMATS = {"txt": "text/plain", "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
            "json": "application/json"}
-MAX_SESSION_EXPORT = 24 * 1024**2
 
 
 class RagWorkspace:
     def __init__(self, access):
         self.access = access
-        self.store = Store(access.directory() / "rag.sqlite", guard=private_sqlite)
+        directory = access.directory()
+        self.owner = directory.name
+        self.store = Store(directory / "rag.sqlite", guard=private_sqlite,
+                           authorize_write=self._authorize_write)
+
+    @contextmanager
+    def _authorize_write(self):
+        accounts = self.access.accounts
+        with accounts.connection(write=True) as db:
+            principal = accounts._principal(db, self.access.identity)
+            if principal.id != self.owner:
+                forbid()
+            yield
 
     def documents(self):
         self.access.principal()
@@ -83,10 +95,10 @@ class AudioWorkspace:
     def enqueue(self, name, payload, settings, *, correlation_id=None):
         return self.queue.submit(self.access.identity,name,payload,settings,correlation_id=correlation_id)
 
-    def jobs(self):
+    def jobs(self, *, completed_only=False):
         try:
             self.queue.ready()
-            return self.queue.list(self.access.identity)
+            return self.queue.list(self.access.identity, completed_only=completed_only)
         except (sqlite3.Error,JobRejected):
             return None
 
@@ -139,11 +151,11 @@ class AudioWorkspace:
 
     def completed(self):
         outputs = self._folder("results")
-        completed = [job.id for job in self.jobs() or () if job.status=="completed"]
+        completed = [job.id for job in self.jobs(completed_only=True) or ()]
         if not outputs.exists():
             return tuple(completed)
         for candidate in outputs.iterdir():
-            if candidate.name.startswith("."):
+            if candidate.name.endswith(".pending"):
                 continue
             try:
                 file = private_path(candidate / "transcript.json")
@@ -158,7 +170,7 @@ class AudioWorkspace:
 
     def save(self, reference, dialogue):
         self._file(reference, "json")
-        return self._reference(export_documents(dialogue, self._folder("results")))
+        return self._reference(export_documents(dialogue, self._folder("results"), max_bytes=MAX_SESSION_EXPORT))
 
     def read(self, reference, extension):
         with self._file(reference, extension).open("rb") as handle:

@@ -188,39 +188,53 @@ class AudioQueue:
         suffix = Path(name).suffix.lower()
         if suffix not in SUPPORTED:
             raise JobRejected("type")
+        if settings.device == "cuda" and os.getenv("RKMMP_AUDIO_CPU_ONLY") == "1":
+            raise JobRejected("config")
         encoded = json.dumps(settings.to_dict(), sort_keys=True, ensure_ascii=False)
         digest = sha256(payload).hexdigest()
         request = request or sha256((digest + suffix + encoded).encode()).hexdigest()
         if not 1 <= len(request) <= 128:
             raise JobRejected("request")
-        rejection = None
-        with self.accounts.connection(write=True) as db:
+        # Do not keep the accounts writer lock across a potentially slow upload.
+        with self.accounts.connection() as db:
             self.check_schema(db)
             owner = self.accounts._principal(db, identity).id
-            existing = db.execute("SELECT id,digest,settings,suffix FROM audio_jobs WHERE owner=? AND request=?",
-                                  (owner, request)).fetchone()
+            existing = self._existing(db, owner, request, digest, encoded, suffix)
             if existing:
-                if existing[1:] != (digest, encoded, suffix):
-                    raise JobRejected("request_conflict")
-                return existing[0]
-            reserved = self.limits.workspace_bytes
-            try:
-                self._capacity(db, owner, len(payload) + reserved)
-            except JobRejected as error:
-                rejection = error
-                self._event(db, "rejected_" + error.code)
-            else:
-                job = correlation_id if isinstance(correlation_id,str) and ID.fullmatch(correlation_id) else uuid4().hex
-                home = self.job_root(owner, job)
-                home.mkdir(parents=True, mode=0o700, exist_ok=False)
-                pending = home / "source.pending"
+                return existing
+        reserved = self.limits.workspace_bytes
+        if self.disk_free() < self.limits.reserve_mib * 1024**2 + len(payload) + reserved:
+            with self.accounts.connection(write=True) as db:
+                self._event(db, "rejected_disk")
+            raise JobRejected("disk")
+        job = correlation_id if isinstance(correlation_id, str) and ID.fullmatch(correlation_id) else uuid4().hex
+        home = self.job_root(owner, job)
+        home.mkdir(parents=True, mode=0o700, exist_ok=False)
+        pending = home / "source.pending"
+        source = home / ("source" + suffix)
+        keep = False
+        try:
+            with pending.open("xb") as file:
+                file.write(payload)
+                file.flush()
+                os.fsync(file.fileno())
+            pending.rename(source)
+            sync_directory(home)
+            rejection = None
+            with self.accounts.connection(write=True) as db:
+                self.check_schema(db)
+                if self.accounts._principal(db, identity).id != owner:
+                    forbid()
+                existing = self._existing(db, owner, request, digest, encoded, suffix)
+                if existing:
+                    return existing
                 try:
-                    with pending.open("xb") as file:
-                        file.write(payload)
-                        file.flush()
-                        os.fsync(file.fileno())
-                    pending.rename(home / ("source" + suffix))
-                    sync_directory(home)
+                    # Free space now already excludes the staged source bytes.
+                    self._capacity(db, owner, reserved)
+                except JobRejected as error:
+                    rejection = error
+                    self._event(db, "rejected_" + error.code)
+                else:
                     now = self.clock()
                     db.execute("""INSERT INTO audio_jobs
                         (id,owner,request,status,max_attempts,settings,source_name,suffix,digest,
@@ -229,18 +243,34 @@ class AudioQueue:
                         (job,owner,request,self.limits.attempts,encoded,name,suffix,digest,
                          self.limits.duration,reserved,now,now,now))
                     self._event(db, "enqueued")
-                finally:
-                    pending.unlink(missing_ok=True)
-        if rejection:
-            raise rejection
-        return job
+                    # An uncertain commit must never cause deletion of an accepted source.
+                    keep = True
+            if rejection:
+                raise rejection
+            return job
+        finally:
+            if not keep:
+                pending.unlink(missing_ok=True)
+                source.unlink(missing_ok=True)
+                home.rmdir()
 
-    def list(self, identity, limit=50):
+    @staticmethod
+    def _existing(db, owner, request, digest, encoded, suffix):
+        existing = db.execute("SELECT id,digest,settings,suffix FROM audio_jobs WHERE owner=? AND request=?",
+                              (owner, request)).fetchone()
+        if existing:
+            if existing[1:] != (digest, encoded, suffix):
+                raise JobRejected("request_conflict")
+            return existing[0]
+        return None
+
+    def list(self, identity, limit=50, *, completed_only=False):
         with self.accounts.connection() as db:
             self.check_schema(db)
             owner = self.accounts._principal(db, identity).id
+            clause = "AND status='completed'" if completed_only else ""
             return [Job(*row) for row in db.execute(
-                f"SELECT {_COLUMN_NAMES} FROM audio_jobs WHERE owner=? ORDER BY created DESC LIMIT ?",
+                f"SELECT {_COLUMN_NAMES} FROM audio_jobs WHERE owner=? {clause} ORDER BY created DESC LIMIT ?",
                 (owner, min(200, max(1, limit))))]
 
     def get(self, identity, key):
@@ -291,15 +321,15 @@ class AudioQueue:
             self._duration(db, "processing", max(0, now-row[0]))
 
     def beat(self, worker):
-        now = self.clock()
         with self.accounts.connection(write=True) as db:
+            now = self.clock()
             db.execute("DELETE FROM audio_workers WHERE seen<?", (now-3600,))
             db.execute("""INSERT INTO audio_workers VALUES (?,?) ON CONFLICT(id)
                           DO UPDATE SET seen=excluded.seen""", (worker,now))
 
-    def claim(self, worker):
-        now = self.clock()
+    def claim(self, worker, *, cpu_only=False):
         with self.accounts.connection(write=True) as db:
+            now = self.clock()
             self.check_schema(db)
             expired = db.execute("""SELECT id,attempts,max_attempts,cancel_requested,owner,status
                 FROM audio_jobs WHERE (status='running' AND (lease<=? OR deadline<=?))
@@ -320,8 +350,9 @@ class AudioQueue:
             # Prefer owners with no current work, then FIFO among eligible submissions.
             row = db.execute("""SELECT j.id,j.created FROM audio_jobs j
                 WHERE j.status IN ('queued','retry_wait') AND j.ready<=?
+                AND (NOT ? OR json_extract(j.settings, '$.device') != 'cuda')
                 ORDER BY EXISTS(SELECT 1 FROM audio_jobs r WHERE r.status='running' AND r.owner=j.owner),
-                         j.ready,j.created LIMIT 1""",(now,)).fetchone()
+                         j.ready,j.created LIMIT 1""",(now,cpu_only)).fetchone()
             if not row:
                 return None
             key, created = row

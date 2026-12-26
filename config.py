@@ -7,7 +7,10 @@ import math
 from dotenv import dotenv_values
 
 ROOT = Path(__file__).resolve().parent
-for key, value in dotenv_values(ROOT / ".env").items():
+# Isolated children receive their configuration explicitly. Re-reading a shared
+# dotenv here would silently restore credentials filtered by the parent.
+settings_env = {} if os.getenv("RKMMP_CHILD_ROLE") else dotenv_values(ROOT / ".env")
+for key, value in settings_env.items():
     if value:
         os.environ.setdefault(key, value)
 os.environ['PYANNOTE_METRICS_ENABLED'] = '0'

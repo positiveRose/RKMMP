@@ -698,3 +698,62 @@ def test_unavailable_ledger_stops_before_transport(tmp_path):
     with pytest.raises(sqlite3.Error):
         client.complete(("system", "synthetic"), 32, lambda x: x, "test")
     assert not requests
+
+
+def test_invalid_unicode_does_not_leave_reservation(tmp_path):
+    malformed = reply().replace("37", r"\ud800")
+    client, ledger, observed = transport(tmp_path, [envelope(malformed), envelope(reply())])
+    answer(client, hits())
+    assert len(observed) == 2
+    assert {row["state"] for row in ledger.summary()} == {"error", "succeeded"}
+
+
+@pytest.mark.parametrize("retry", ["repair", "rate_limit"])
+def test_authorization_checked_before_retry(tmp_path, monkeypatch, retry):
+    from src.access import Denied
+
+    monkeypatch.setattr("src.rag.deepseek.sleep", lambda _: None)
+    initial = envelope("{}") if retry == "repair" else HTTPError(URL, 429, "", {}, BytesIO())
+    client, ledger, observed = transport(tmp_path, [initial, envelope(reply())], attempts=2)
+
+    def check():
+        if observed:
+            raise Denied("disabled")
+
+    backend = DeepSeekBackend(client, "test", authorize=check)
+    with pytest.raises(Denied):
+        AnswerGenerator(backend, GEN_OUTPUT).generate("fixture", hits())
+    assert len(observed) == 1
+    assert all(row["state"] == "error" for row in ledger.summary())
+    assert ledger.status()["budget"]["remaining_attempts"] == 1
+
+
+def test_aggregate_selects_factual_variant(tmp_path):
+    import rag_study.deepseek_experiment as experiment
+
+    args = SimpleNamespace(output=tmp_path, review=None, complete_factual_response=True)
+    row = dict(question_id="fixture", condition="G0", packed_evidence=None, expected_status="answered")
+    plan = dict(experiment_id="test", rows=[row])
+    for name, value in (("FactualCorrectness", .2), ("FactualCorrectness-complete", .8)):
+        path = result_path(args, plan, row, f"judge/{name}/1")
+        experiment.write(path, dict(status="scored", value=value, question_id="fixture"))
+    report = aggregate(args, plan, None)
+    assert report["G0"]["FactualCorrectness"]["repeats"]["1"]["value"] == .8
+    args.complete_factual_response = False
+    report = aggregate(args, plan, None)
+    assert report["G0"]["FactualCorrectness"]["repeats"]["1"]["value"] == .2
+
+
+def test_deadline_before_transport_does_not_send(tmp_path, monkeypatch):
+    clock = [0]
+    monkeypatch.setattr("src.rag.deepseek.monotonic", lambda: clock[0])
+    client, ledger, observed = transport(tmp_path, [envelope(reply())])
+    client.deadline = 5
+    client.connect_timeout = 1
+
+    def authorize():
+        clock[0] += 3
+
+    with pytest.raises(DeepSeekError, match="deadline"):
+        client.complete(("system", "question"), 64, json.loads, "test", authorize=authorize)
+    assert not observed and not ledger.pending()

@@ -8,11 +8,12 @@ from math import isfinite
 import os
 from pathlib import Path
 from statistics import mean
-from subprocess import PIPE, Popen, TimeoutExpired
+from tempfile import TemporaryFile
+from contextlib import ExitStack
 from time import perf_counter
 
 from rag_study.generation import checkpoint
-from rag_study.judge_embeddings import E5_PATH, E5_PYTHON
+from rag_study.judge_embeddings import E5_PATH
 from rag_study.run import KS, save
 from src.rag.answers import LlamaServer
 
@@ -76,7 +77,6 @@ async def retrieval(rows):
 async def generated(rows, args):
     require_version()
     from pydantic import BaseModel
-    from ragas.embeddings.base import BaseRagasEmbedding
     from ragas.llms.base import InstructorBaseRagasLLM
     from ragas.metrics.collections import AnswerRelevancy, Faithfulness, FactualCorrectness
 
@@ -106,33 +106,6 @@ async def generated(rows, args):
     class Probe(BaseModel):
         value: str
 
-    class LocalE5(BaseRagasEmbedding):
-        def embed_texts(self, texts, **kwargs):
-            if worker.stdin is None or worker.stdout is None or worker.poll() is not None:
-                raise RuntimeError("Процесс E5 недоступен")
-            worker.stdin.write(json.dumps(texts, ensure_ascii=False) + "\n")
-            worker.stdin.flush()
-            line = worker.stdout.readline()
-            if not line:
-                raise RuntimeError("Процесс E5 завершился без ответа")
-            reply = json.loads(line)
-            if "error" in reply:
-                raise RuntimeError(reply["error"])
-            vectors = reply["vectors"]
-            if len(vectors) != len(texts) or any(
-                    len(v) != 384 or not all(isfinite(x) for x in v) or not any(v) for v in vectors):
-                raise ValueError("Некорректные векторы локального E5")
-            return vectors
-
-        def embed_text(self, text, **kwargs):
-            return self.embed_texts([text])[0]
-
-        async def aembed_text(self, text, **kwargs):
-            return await asyncio.to_thread(self.embed_text, text)
-
-        async def aembed_texts(self, texts, **kwargs):
-            return await asyncio.to_thread(self.embed_texts, texts)
-
     manifest = dict(kind="llm", fields={k: list(v) for k, v in LLM_FIELDS.items()}, classes=list(LLM_FIELDS),
                     api="ragas.metrics.collections", llm=args.judge_model, model_path=actual_model,
                     port=args.judge_port, context=args.judge_context, max_tokens=args.judge_tokens,
@@ -150,13 +123,14 @@ async def generated(rows, args):
     if probe.value.casefold().strip() != "готово":
         raise RuntimeError(f"Русскоязычный тест структурированного ответа не пройден: {probe.value!r}")
 
-    worker = None
+    from rag_study.deepseek_judge import e5_worker
+
+    resources = ExitStack()
     embedding_error = None
     try:
         try:
-            worker = Popen([str(E5_PYTHON), "-I", "-B", "-X", "utf8", "rag_study/run_e5.py",
-                            "rag_study.judge_embeddings"], stdin=PIPE, stdout=PIPE, encoding="utf-8")
-            embeddings = LocalE5()
+            stderr = resources.enter_context(TemporaryFile())
+            embeddings = resources.enter_context(e5_worker(stderr))
             await embeddings.aembed_text("Что было решено на встрече?")
         except (OSError, RuntimeError, ValueError) as error:
             embedding_error = str(error)
@@ -190,14 +164,7 @@ async def generated(rows, args):
                 checkpoint(journal, state)
             results.append(scored)
     finally:
-        if worker is not None:
-            worker.stdin.close()
-            try:
-                worker.wait(timeout=5)
-            except TimeoutExpired:
-                worker.kill()
-                worker.wait()
-            worker.stdout.close()
+        resources.close()
     return results, dict(manifest, input_sha256=sha256(
         json.dumps(rows, ensure_ascii=False, sort_keys=True).encode()).hexdigest())
 

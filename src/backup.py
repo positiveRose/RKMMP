@@ -11,7 +11,6 @@ from src.audio_checkpoint import checksum, write_atomic
 
 _VERSION = 1
 _NAMES = frozenset(("inputs","results","jobs"))
-_SKIP_DIRS = frozenset(("work",))
 _SIDECARS = ("-wal","-shm","-journal")
 
 
@@ -32,11 +31,12 @@ def _safe_key(key):
 def _walk(directory):
     for entry in private_path(directory).iterdir():
         checked=private_path(entry)
-        if entry.name.startswith(".") or entry.name.endswith((".pending",*_SIDECARS)):
+        if entry.name.endswith((".pending", *_SIDECARS)):
             continue
         if checked.is_dir():
-            if checked.name not in _SKIP_DIRS and not checked.name.startswith("rkmm_stage1_"):
-                yield from _walk(checked)
+            if checked.name.startswith("rkmm_stage1_") and directory.parent.name == "attempts":
+                continue
+            yield from _walk(checked)
         elif checked.is_file():
             yield checked
 
@@ -125,24 +125,33 @@ def verify(source):
         has_queue=db.execute("SELECT 1 FROM sqlite_master WHERE name='audio_jobs'").fetchone()
         if db.execute("PRAGMA foreign_key_check").fetchone():
             raise ValueError("Broken registry relationship")
-        jobs=db.execute("SELECT id,owner,suffix,status,result FROM audio_jobs").fetchall() if has_queue else []
-        checkpoints=db.execute("""SELECT c.job,j.owner,c.stage,c.generation FROM audio_checkpoints c
+        jobs=db.execute("SELECT id,owner,suffix,status,result,digest FROM audio_jobs").fetchall() if has_queue else []
+        checkpoints=db.execute("""SELECT c.job,j.owner,c.stage,c.generation,c.digest FROM audio_checkpoints c
                                    JOIN audio_jobs j ON j.id=c.job""").fetchall() if has_queue else []
     if any(key.startswith("users/") and key.split("/")[1] not in owners for key in files):
         raise ValueError("File without an existing owner")
-    for key,owner,suffix,status,result in jobs:
-        prefix=f"users/{owner}/jobs/{key}/"
-        if prefix+"source"+suffix not in files:
-            raise ValueError("Missing job source")
-        if status=="completed":
-            generation,folder=json.loads(result)
-            for ext in ("json","txt","docx"):
-                if prefix+f"attempts/{generation}/output/{folder}/transcript.{ext}" not in files:
-                    raise ValueError("Missing job result")
-    for key,owner,stage,generation in checkpoints:
-        prefix=f"users/{owner}/jobs/{key}/attempts/{generation}/"
-        if prefix+stage+".json" not in files or stage=="prepare" and prefix+"prepared.wav" not in files:
-            raise ValueError("Missing job checkpoint")
+    def require_digest(key, expected):
+        if key not in files or files[key]["sha256"] != expected:
+            raise ValueError("Job checksum mismatch")
+
+    exports = {}
+    for key, owner, stage, generation, digest in checkpoints:
+        prefix = f"users/{owner}/jobs/{key}/attempts/{generation}/"
+        path = prefix + stage + ".json"
+        require_digest(path, digest)
+        if stage in {"prepare", "export"}:
+            value = json.loads((base / path).read_bytes())["value"]
+            if stage == "prepare":
+                require_digest(prefix + "prepared.wav", value["digest"])
+            else:
+                folder = value["folder"]
+                for ext in ("json", "txt", "docx"):
+                    require_digest(prefix + f"output/{folder}/transcript.{ext}", value["digests"][ext])
+                exports[key] = [generation, folder]
+    for key, owner, suffix, status, result, digest in jobs:
+        require_digest(f"users/{owner}/jobs/{key}/source{suffix}", digest)
+        if status == "completed" and json.loads(result) != exports.get(key):
+            raise ValueError("Missing or inconsistent job result")
     return manifest
 
 

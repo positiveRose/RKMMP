@@ -1,5 +1,6 @@
 """Install and configure pinned official portable Windows monitoring binaries."""
 import argparse
+from base64 import b64encode
 from hashlib import file_digest
 import json
 import os
@@ -8,6 +9,7 @@ import secrets
 import shutil
 import stat
 import subprocess
+from src.child_environment import child_environment, powershell
 import tarfile
 from urllib.error import URLError
 from urllib.parse import urlsplit
@@ -188,27 +190,66 @@ def install(root, name, local_archive=None):
         installed(root, name)
 
 
+class PrivateAclError(PermissionError):
+    """Fixed stage and numeric exit status, without PowerShell output."""
+
+
 def writable_private_folder(folder):
     folder = private_path(folder)
     folder.mkdir(mode=0o700,parents=True,exist_ok=True)
     if os.name == "nt":
-        command = (
-            '$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User;'
-            '$p=$env:RKMMP_ACL_TARGET;$old=Get-Acl -LiteralPath $p -ErrorAction Stop;'
-            '$rules=@($old.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]));'
-            'if($old.AreAccessRulesProtected -and $old.GetOwner([Security.Principal.SecurityIdentifier]) -eq $sid'
-            ' -and $rules.Count -eq 1 -and $rules[0].IdentityReference -eq $sid'
-            ' -and $rules[0].FileSystemRights -eq [Security.AccessControl.FileSystemRights]::FullControl'
-            ' -and $rules[0].AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow'
-            ' -and [int]$rules[0].InheritanceFlags -eq 3 -and [int]$rules[0].PropagationFlags -eq 0){exit 0};'
-            '$a=New-Object Security.AccessControl.DirectorySecurity;'
-            '$a.SetOwner($sid);$a.SetAccessRuleProtection($true,$false);'
-            '$r=New-Object Security.AccessControl.FileSystemAccessRule($sid,"FullControl",'
-            '"ContainerInherit,ObjectInherit","None","Allow");$a.AddAccessRule($r);'
-            'Set-Acl -LiteralPath $p -AclObject $a -ErrorAction Stop'
-        )
-        subprocess.run(["powershell.exe","-NoProfile","-NonInteractive","-Command",command],
-                       env=dict(os.environ,RKMMP_ACL_TARGET=str(folder)),capture_output=True,check=True)
+        # Run the same script on Windows PowerShell 5.1 regardless of native quoting.
+        script = """
+$ErrorActionPreference = 'Stop'
+$stage = 10
+try {
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    $p = $env:RKMMP_ACL_TARGET
+    $stage = 11
+    $old = [IO.Directory]::GetAccessControl($p)
+    $stage = 12
+    $type = [Security.Principal.SecurityIdentifier]
+    $rule = [Security.AccessControl.FileSystemAccessRule]::new(
+        $sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+    function Test-PrivateDirectory($acl) {
+        $rules = @($acl.GetAccessRules($true, $true, $type))
+        return ($acl.AreAccessRulesProtected -and $acl.GetOwner($type).Equals($sid) -and
+            $rules.Count -eq 1 -and $rules[0].IdentityReference.Equals($sid) -and
+            $rules[0].FileSystemRights -eq $rule.FileSystemRights -and
+            $rules[0].AccessControlType -eq $rule.AccessControlType -and
+            $rules[0].InheritanceFlags -eq $rule.InheritanceFlags -and
+            $rules[0].PropagationFlags -eq $rule.PropagationFlags -and !$rules[0].IsInherited)
+    }
+    $stage = 13
+    if (Test-PrivateDirectory $old) { exit 0 }
+    $stage = 14
+    $acl = [Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetAccessRuleProtection($true, $false)
+    $acl.AddAccessRule($rule)
+    $stage = 15
+    if (!$old.GetOwner($type).Equals($sid)) { $acl.SetOwner($sid) }
+    $stage = 16
+    [IO.Directory]::SetAccessControl($p, $acl)
+    $stage = 17
+    if (!(Test-PrivateDirectory ([IO.Directory]::GetAccessControl($p)))) { exit 17 }
+    exit 0
+} catch {
+    exit $stage
+}
+"""
+        encoded = b64encode(script.encode("utf-16-le")).decode("ascii")
+        stages = {10: "identity", 11: "read", 12: "rule", 13: "inspect",
+                  14: "protect", 15: "owner", 16: "apply", 17: "verify"}
+        try:
+            result = subprocess.run(
+                [powershell(), "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+                env=dict(child_environment("acl"), RKMMP_ACL_TARGET=str(folder)),
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+        except (OSError, KeyError, ValueError, subprocess.SubprocessError):
+            raise PrivateAclError("Private directory ACL failed (launch)") from None
+        if result.returncode:
+            stage = stages.get(result.returncode, "startup")
+            raise PrivateAclError(f"Private directory ACL failed ({stage}, {result.returncode})")
     elif folder.stat().st_mode & 0o077:
         raise PermissionError("Use a private monitoring directory")
     return folder
@@ -233,7 +274,7 @@ def monitor_services(monitoring, runtime, ports, name):
                           f'    static_configs: [{{targets: ["127.0.0.1:{port}"]}}]'))
         config.write_text("\n".join(lines)+"\n",encoding="utf-8")
         subprocess.run([str(binaries["promtool"]),"check","config",str(config)],cwd=home,
-                       capture_output=True,check=True,timeout=20)
+                       env=child_environment("promtool"),capture_output=True,check=True,timeout=20)
         command = [str(binaries[name]), f"--config.file={config}",
                    f"--web.listen-address=127.0.0.1:{ports[name]}",f"--storage.tsdb.path={home/'tsdb'}"]
         return name,command,{},(ports[name],"/-/ready"),home

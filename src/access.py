@@ -200,14 +200,18 @@ class Accounts:
         security_event("account", "create")
         return key
 
-    def update(self, actor, target, *, role, active):
-        if role not in ROLES or type(active) is not bool:
+    def update(self, actor, target, *, role=None, active=None):
+        if ((role is None and active is None) or (role is not None and role not in ROLES)
+                or (active is not None and type(active) is not bool)):
             raise ValueError("Invalid account state")
         with self.connection(write=True) as db:
             principal = self._principal(db, actor, admin=True)
             previous = db.execute("SELECT role,active FROM users WHERE id=?", (target,)).fetchone()
             if previous is None:
                 forbid("unknown")
+            # Resolve omitted fields under the same writer lock as revocation.
+            role = previous[0] if role is None else role
+            active = bool(previous[1]) if active is None else active
             if (role, int(active)) == previous:
                 return False
             if (previous == ("ADMIN", 1) and not (role == "ADMIN" and active)

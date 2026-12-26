@@ -1,6 +1,7 @@
 r"""Run: .venv\Scripts\python.exe -m streamlit run app.py"""
 from base64 import b64encode
 import uuid
+import os
 import sqlite3
 import streamlit as st
 from config import Settings
@@ -24,6 +25,7 @@ def demo():
 
 
 workspace = AudioWorkspace(require_access(demo))
+cpu_only = os.getenv("RKMMP_AUDIO_CPU_ONLY") == "1"
 processing, results = st.tabs(['Обработка', 'Результаты'])
 
 with processing:
@@ -32,7 +34,8 @@ with processing:
                                 max_upload_size=workspace.queue.limits.upload_mib)
     model = st.selectbox('Модель распознавания', ['tiny', 'base', 'small', 'medium', 'large-v3', 'turbo'], index=2)
     count = st.number_input('Количество говорящих (0 — автоматически)', min_value=0, max_value=50, value=0)
-    device = st.selectbox('Устройство', ['auto', 'cpu', 'cuda'], help='auto: попытка GPU, при ошибке — повтор на CPU. cuda: ошибки показываются без перехода на CPU.')
+    devices = ["cpu"] if cpu_only else ["auto", "cpu", "cuda"]
+    device = st.selectbox('Устройство', devices, help='auto: попытка GPU, при ошибке — повтор на CPU. cuda: ошибки показываются без перехода на CPU.')
     with st.expander('Параметры распознавания'):
         beam = st.number_input('Размер луча поиска', min_value=1, max_value=10, value=5)
         vad = st.checkbox('Фильтр речевой активности (VAD)', value=True)
@@ -109,8 +112,8 @@ with results:
         if unaligned:
             st.warning('Часть текста сохранена без пригодных временных меток и без назначения говорящего.')
             for item in unaligned:
-                st.write(item['text'])
-        st.write(' · '.join(f'{label} ({speaker})' for speaker, label in data['speakers'].items()))
+                st.text(item['text'])
+        st.text(' · '.join(f'{label} ({speaker})' for speaker, label in data['speakers'].items()))
         rows = []
         for segment in data['segments']:
             if segment['speaker'] is None:
