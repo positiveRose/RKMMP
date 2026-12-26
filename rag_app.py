@@ -212,7 +212,8 @@ def app():
                                     else:
                                         raise ValueError("Неизвестный провайдер генерации")
                                     action = lambda: generator.generate(query,hits)
-                                    answer, context = (cached_circuit("deepseek").run(action)
+                                    answer, context = (cached_circuit("deepseek").run(
+                                        action, cached=lambda result: result[1].completion is None or bool(result[1].completion.get("cache_hit")))
                                                        if provider_name=="deepseek" else action())
                                     generation.answer(answer.status)
                             except (ImportError, ValueError, OSError, RuntimeError, sqlite3.Error) as error:

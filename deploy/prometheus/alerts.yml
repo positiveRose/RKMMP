@@ -14,7 +14,7 @@ groups:
         expr: rkmmp_queue_oldest_wait_seconds > 600
         for: 3m
       - alert: RKMMPDiskReserve
-        expr: rkmmp_queue_disk_free_bytes < rkmmp_queue_disk_reserve_bytes
+        expr: rkmmp_queue_disk_free_bytes < rkmmp_queue_disk_reserve_bytes or rkmmp_queue_storage_available == 0
         for: 1m
       - alert: RKMMPGeneratorCircuitOpen
         expr: rkmmp_circuit_state{backend="deepseek"} == 1

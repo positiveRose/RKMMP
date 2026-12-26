@@ -49,9 +49,15 @@ class Store:
         try:
             if write:
                 db.execute("BEGIN IMMEDIATE")
-            # Hold the account lock through commit, never during embedding or parsing.
-            with (self._authorize_write() if write else nullcontext()), db:
-                yield db
+                # A reader must not hold up the account writer lock through a long commit.
+                if self._authorize_write is not nullcontext:
+                    db.execute("PRAGMA busy_timeout=1000")
+            yield db
+            if write:
+                # Prepare changes under the RAG lock, then authorize immediately
+                # before commit. Revocation and publication are serialized.
+                with self._authorize_write():
+                    db.commit()
         finally:
             db.close()
 

@@ -29,8 +29,9 @@ def readiness(component, queue=None):
                 queue.check_schema(db)
                 now = queue.clock()
                 heartbeat, = db.execute("SELECT max(seen) FROM audio_workers WHERE seen<=?", (now,)).fetchone()
-        disk=queue.disk_free()
-        if disk<queue.limits.reserve_mib*1024**2:
+        try:
+            queue.check_storage()
+        except JobRejected:
             return {"status":"unavailable","component":component,"storage":"low_space"}
         if component in {"audio","worker"} and (heartbeat is None or now-heartbeat>20):
             return {"status":"degraded" if component=="audio" else "unavailable",
@@ -67,6 +68,13 @@ def queue_metrics(queue):
     if age is not None:
         metric("worker_heartbeat_age_seconds","gauge","Age of the most recent worker heartbeat",
                [("","",max(0,now-age))])
+    try:
+        queue.check_storage()
+        storage_ok = 1
+    except JobRejected:
+        storage_ok = 0
+    metric("queue_storage_available", "gauge", "Storage and temporary volume reserves available",
+           [("", "", storage_ok)])
     metric("queue_disk_free_bytes","gauge","Free bytes available to audio queue storage",
            [("","",queue.disk_free())])
     metric("queue_disk_reserve_bytes","gauge","Minimum configured storage free-space reserve",

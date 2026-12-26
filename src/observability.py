@@ -16,7 +16,7 @@ from pathlib import Path
 import sqlite3
 import subprocess
 from queue import Empty, Full, Queue
-from threading import Event, RLock, Thread
+from threading import Condition, Event, RLock, Thread
 from time import perf_counter
 from uuid import uuid4
 
@@ -112,6 +112,8 @@ class Registry:
 
 _registry = Registry()
 _runtime_lock = RLock()
+_log_idle = Condition(_runtime_lock)
+_log_inflight = 0
 _log = logging.getLogger("rkmmp.operational")
 _log.propagate = False
 _log.setLevel(logging.DEBUG)
@@ -219,7 +221,8 @@ def _write_logs():
 
 
 def _stop_logging():
-    with _runtime_lock:
+    with _log_idle:
+        _log_idle.wait_for(lambda: not _log_inflight, timeout=2)
         _log_stop.set()
     if _log_thread is not None:
         _log_thread.join(timeout=2)
@@ -301,6 +304,10 @@ def observe(operation, *, backend=None, stage=None, device=None):
 
 @contextmanager
 def _observe(operation, backend, stage, device, metrics_on, directory):
+    global _log_inflight
+    if directory:
+        with _log_idle:
+            _log_inflight += 1
     metrics = _registry
     tracked = False
     if metrics_on and stage is None:
@@ -342,6 +349,11 @@ def _observe(operation, backend, stage, device, metrics_on, directory):
             if directory:
                 _log_event(operation, stage, backend, status, failure, elapsed, directory)
         finally:
+            if directory:
+                with _log_idle:
+                    _log_inflight -= 1
+                    if not _log_inflight:
+                        _log_idle.notify_all()
             if token is not None:
                 _context.reset(token)
 

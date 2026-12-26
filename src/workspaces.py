@@ -1,5 +1,7 @@
 """Owner-scoped web application storage. CLI and research entry points use their own paths."""
 from contextlib import contextmanager
+from heapq import nlargest
+import os
 import json
 import sqlite3
 from pathlib import Path
@@ -95,10 +97,10 @@ class AudioWorkspace:
     def enqueue(self, name, payload, settings, *, correlation_id=None):
         return self.queue.submit(self.access.identity,name,payload,settings,correlation_id=correlation_id)
 
-    def jobs(self, *, completed_only=False):
+    def jobs(self, *, completed_only=False, offset=0):
         try:
             self.queue.ready()
-            return self.queue.list(self.access.identity, completed_only=completed_only)
+            return self.queue.list(self.access.identity, completed_only=completed_only, offset=offset)
         except (sqlite3.Error,JobRejected):
             return None
 
@@ -149,21 +151,50 @@ class AudioWorkspace:
             forbid()
         return target
 
-    def completed(self):
+    def job_count(self, *, completed_only=False):
+        try:
+            return self.queue.count(self.access.identity, completed_only=completed_only)
+        except (sqlite3.Error, JobRejected):
+            return 0
+
+    def _manual_results(self):
         outputs = self._folder("results")
-        completed = [job.id for job in self.jobs(completed_only=True) or ()]
         if not outputs.exists():
-            return tuple(completed)
-        for candidate in outputs.iterdir():
-            if candidate.name.endswith(".pending"):
-                continue
-            try:
-                file = private_path(candidate / "transcript.json")
-                if file.is_file() and file.stat().st_size <= MAX_SESSION_EXPORT:
-                    completed.append(candidate.name)
-            except (Denied, FileNotFoundError):
-                continue
-        return tuple(sorted(completed, reverse=True))
+            return
+        with os.scandir(outputs) as entries:
+            for entry in entries:
+                candidate = outputs / entry.name
+                if candidate.name.endswith(".pending"):
+                    continue
+                try:
+                    file = private_path(candidate / "transcript.json")
+                    if file.is_file() and file.stat().st_size <= MAX_SESSION_EXPORT:
+                        yield candidate.name
+                except (Denied, FileNotFoundError):
+                    continue
+
+    def result_count(self):
+        return self.job_count(completed_only=True) + sum(1 for _ in self._manual_results())
+
+    def completed(self, *, offset=0):
+        if type(offset) is not int or offset < 0:
+            raise ValueError("Invalid result offset")
+        count = self.job_count(completed_only=True)
+        page = [job.id for job in self.jobs(completed_only=True, offset=offset) or ()]
+        if len(page) < 50:
+            first = max(0, offset - count)
+            # Bound memory even for a large collection of manually edited versions.
+            before = None
+            while first:
+                batch = nlargest(min(50, first), (name for name in self._manual_results()
+                                                 if before is None or name < before))
+                if not batch:
+                    return tuple(page)
+                first -= len(batch)
+                before = batch[-1]
+            page.extend(nlargest(50 - len(page), (name for name in self._manual_results()
+                                                 if before is None or name < before)))
+        return tuple(sorted(page, reverse=True))
 
     def result(self, reference):
         return Dialogue.from_dict(json.loads(self.read(reference, "json").decode("utf-8")))

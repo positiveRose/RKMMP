@@ -48,6 +48,9 @@ def _source_files(accounts):
         has_queue=db.execute("SELECT 1 FROM sqlite_master WHERE name='audio_jobs'").fetchone()
         if has_queue and db.execute("SELECT 1 FROM audio_jobs WHERE status='running' LIMIT 1").fetchone():
             raise ValueError("Stop audio processing before snapshot")
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='audio_uploads'").fetchone() and \
+                db.execute("SELECT 1 FROM audio_uploads LIMIT 1").fetchone():
+            raise ValueError("Resolve pending uploads before snapshot")
     source=accounts.root
     for owner in users:
         if not ID.fullmatch(owner):

@@ -20,10 +20,12 @@ from src.workspaces import AudioWorkspace
 
 
 @pytest.fixture
-def queue(ui_auth):
+def queue(ui_auth, monkeypatch):
     accounts, identity, _ = ui_auth
     clock = [1000.]
     service = AudioQueue(accounts, Limits(lease=3,deadline=60,stage_timeout=30), lambda:clock[0])
+    from src.storage_space import Requirement, DEFAULT_RESERVE
+    monkeypatch.setattr("src.audio_jobs.temporary_storage", lambda: Requirement(accounts.root, DEFAULT_RESERVE))
     service.initialize()
     service.initialize()
     return service,identity,clock
@@ -306,3 +308,81 @@ def test_invalid_checkpoint_is_not_reused(queue, monkeypatch):
     resumed = Execution(q, q.claim("other"), Event())
     assert resumed.stage("diarization", lambda: {"regular": []}, validate=lambda x: "regular" in x) == {"regular": []}
     assert not resumed.reused
+
+
+def test_completed_pages_are_bounded_and_owner_scoped(queue, monkeypatch):
+    from src.access import Access
+    q, identity, clock = queue
+    monkeypatch.setattr(q, "disk_free", lambda: 10**12)
+    alpha = identity("alpha")
+    first = input_job(q, alpha)
+    with q.accounts.connection(write=True) as db:
+        db.execute("UPDATE audio_jobs SET status='completed' WHERE id=?", (first,))
+        for i in range(50):
+            db.execute("""INSERT INTO audio_jobs
+                (id,owner,request,status,max_attempts,settings,source_name,suffix,digest,
+                 duration_limit,reserve,created,updated,ready)
+                SELECT ?,owner,?,'completed',max_attempts,settings,source_name,suffix,digest,
+                       duration_limit,reserve,created+1,updated,ready FROM audio_jobs WHERE id=?""",
+                       (f"{i:032x}", str(i), first))
+    workspace = AudioWorkspace(Access(q.accounts, alpha))
+    assert workspace.job_count(completed_only=True) == 51
+    assert len(workspace.completed()) == 50
+    assert workspace.completed(offset=50) == (first,)
+    assert not AudioWorkspace(Access(q.accounts, identity("beta"))).completed(offset=50)
+
+
+def test_offline_cleanup_only_removes_registered_pending_upload(queue):
+    from src.retention import prune
+    from os import utime
+    q, identity, clock = queue
+    owner = q.accounts.principal(identity("alpha")).id
+    with q.accounts.connection(write=True) as db:
+        for i, filename in enumerate(("source.pending", "source.wav", "source.pending")):
+            key = f"{i:032x}"
+            home = q.job_root(owner, key)
+            home.mkdir(parents=True)
+            file = home / filename
+            file.write_bytes(b"fixture")
+            utime(file, (100, 100))
+            if i != 2:
+                db.execute("INSERT INTO audio_uploads VALUES (?,?,?,?)", (key, owner, 7, 100))
+    clock[0] += 9 * 86400
+    assert prune(q.accounts, clock=q.clock) == (1, 7)
+    assert prune(q.accounts, clock=q.clock, apply=True) == (1, 7)
+    assert not q.job_root(owner, "0"*32).exists()
+    assert (q.job_root(owner, "0"*31+"1") / "source.wav").is_file()
+    assert (q.job_root(owner, "0"*31+"2") / "source.pending").is_file()
+    with q.accounts.connection() as db:
+        assert db.execute("SELECT count(*) FROM audio_uploads").fetchone() == (0,)
+    from src.backup import backup
+    manifest = backup(q.accounts.root, q.accounts.root.parent / "snapshot")
+    assert any(k.endswith("/source.wav") for k in manifest["files"])
+
+
+def test_cpu_profile_cannot_retry_cuda_job(queue, monkeypatch):
+    q, identity, _ = queue
+    user = identity("alpha")
+    monkeypatch.setattr(q, "disk_free", lambda: 10**12)
+    key = q.submit(user, "sample.wav", b"fixture", Settings(device="cuda"))
+    q.fail(q.claim("worker"), "worker")
+    monkeypatch.setenv("RKMMP_AUDIO_CPU_ONLY", "1")
+    with pytest.raises(JobRejected, match="config"):
+        q.retry(user, key)
+    assert q.get(user, key).status == "failed"
+
+
+def test_manual_versions_do_not_overflow_job_pages(queue):
+    from src.access import Access
+    q, identity, _ = queue
+    workspace = AudioWorkspace(Access(q.accounts, identity("alpha")))
+    folder = workspace._folder("results")
+    for i in range(52):
+        target = folder / f"manual-{i:02}"
+        target.mkdir(parents=True)
+        (target / "transcript.json").write_text("{}", encoding="utf-8")
+    assert workspace.result_count() == 52
+    page = workspace.completed()
+    next_page = workspace.completed(offset=50)
+    assert len(page) == 50 and len(next_page) == 2
+    assert not set(page).intersection(next_page)

@@ -473,3 +473,25 @@ def test_manual_export_size_limit_preserves_previous_version(subjects, monkeypat
     with pytest.raises(ValueError, match="delivery limit"):
         audio.save(original, dialogue("fixture" * 1000))
     assert [path.name for path in folder.iterdir()] == [original]
+
+
+def test_rag_writer_rechecks_owner_after_preparing_payload(subjects, monkeypatch):
+    registry, alpha, _, admin = subjects
+    workspace = RagWorkspace(alpha)
+    key = alpha.principal().id
+    original = json.dumps
+    changed = False
+
+    def during_write(value, **kwargs):
+        nonlocal changed
+        if isinstance(value, dict) and "file_hash" in value and not changed:
+            changed = True
+            registry.update(admin.identity, key, active=False)
+        return original(value, **kwargs)
+
+    monkeypatch.setattr("src.rag.store.json.dumps", during_write)
+    with pytest.raises(Denied):
+        workspace.put("fixture.txt", b"fixture")
+    assert changed
+    registry.update(admin.identity, key, active=True)
+    assert not workspace.documents()

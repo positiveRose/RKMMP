@@ -494,3 +494,13 @@ tests:
   - alertname: RKMMPOperationErrors
     eval_time: 15m
     exp_alerts: []
+
+- interval: 15s
+  input_series:
+  - series: rkmmp_queue_storage_available
+    values: "0x12"
+  alert_rule_test:
+  - eval_time: 2m
+    alertname: RKMMPDiskReserve
+    exp_alerts:
+    - exp_labels: {}

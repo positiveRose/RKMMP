@@ -40,7 +40,11 @@ with processing:
         beam = st.number_input('Размер луча поиска', min_value=1, max_value=10, value=5)
         vad = st.checkbox('Фильтр речевой активности (VAD)', value=True)
         context = st.checkbox('Учитывать текст предыдущего сегмента', value=False)
-    jobs = workspace.jobs()
+    total = workspace.job_count()
+    job_page = 1
+    if total > 50:
+        job_page = st.number_input("Страница очереди", min_value=1, max_value=(total + 49) // 50, value=1)
+    jobs = workspace.jobs(offset=(job_page - 1) * 50)
     if jobs is None:
         st.warning("Очередь аудио не настроена или недоступна.")
     if st.button('Начать обработку', disabled=uploaded is None or jobs is None, type='primary'):
@@ -82,7 +86,11 @@ with processing:
 with results:
     current = st.session_state.get("reference")
     try:
-        available = workspace.completed()
+        count = workspace.result_count()
+        page = 1
+        if count > 50:
+            page = st.number_input("Страница результатов", min_value=1, max_value=(count + 49) // 50, value=1)
+        available = workspace.completed(offset=(page - 1) * 50)
         if available:
             with st.form("previous_record"):
                 selected = st.selectbox("Сохранённые результаты", available)

@@ -55,7 +55,7 @@ class Circuit:
             else:
                 self.failures=0
 
-    def run(self, action):
+    def run(self, action, *, cached=None):
         ticket=self._enter()
         try:
             result=action()
@@ -66,7 +66,14 @@ class Circuit:
             # A user or configuration rejection does not establish provider recovery.
             self._complete(ticket,temporary,False)
             raise
-        self._complete(ticket,False,True)
+        if cached is not None and cached(result):
+            # A local answer cannot establish that the provider recovered.
+            with self.lock:
+                if ticket[0] == self.epoch and ticket[1]:
+                    self.probe = False
+                    circuit_state(self.backend, 1)
+        else:
+            self._complete(ticket,False,True)
         return result
 
 

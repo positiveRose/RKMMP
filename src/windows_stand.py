@@ -19,7 +19,8 @@ from uuid import uuid4
 
 from src.access import Accounts, issuer_url, private_path, private_root
 from src.audio_checkpoint import process_lock, write_atomic
-from src.audio_jobs import AudioQueue
+from src.audio_jobs import AudioQueue, Limits
+from src.storage_space import DEFAULT_RESERVE, MIB, Requirement, check_space, system_warning
 from src.audio_processor import ffmpeg_path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -94,10 +95,10 @@ def reachable(port, path):
         return False
 
 
-def web_readiness(port):
+def web_readiness(port, *, metrics=True):
     try:
         state = json.loads(endpoint(port, "/ready")).get("status")
-        if state in {"healthy", "degraded"} and endpoint(port, "/metrics"):
+        if state in {"healthy", "degraded"} and (not metrics or endpoint(port, "/metrics")):
             return state
     except (OSError, ValueError, AttributeError):
         pass
@@ -131,11 +132,13 @@ def require_ports(ports):
             raise RuntimeError(f"Port {port} for {name} is unavailable") from None
 
 
-def local_disk(runtime):
-    if os.name == "nt" and shutil.disk_usage("C:/").free < 5 * 1024**3:
-        raise RuntimeError("System disk reserve is below 5 GiB")
-    if shutil.disk_usage(runtime).free < 2 * 1024**3:
-        raise RuntimeError("Runtime disk reserve is below 2 GiB")
+def local_disk(runtime, accounts=None):
+    temporary = private_path(runtime / "tmp")
+    temporary.mkdir(exist_ok=True)
+    targets = [Requirement(runtime, DEFAULT_RESERVE), Requirement(temporary, DEFAULT_RESERVE)]
+    if accounts:
+        targets.append(Requirement(accounts, Limits.from_env().reserve_mib * MIB))
+    check_space(*targets)
 
 
 def storage_warning(path):
@@ -163,12 +166,10 @@ def storage_warning(path):
     return None
 
 
-def model_presence():
-    from config import AI_STORAGE
-
-    cache = Path(os.environ.get("HF_HOME") or AI_STORAGE / "cache" / "huggingface")
+def model_presence(env):
+    cache = Path(env["HF_HUB_CACHE"])
     def cached(slug, filename):
-        snapshots=cache/"hub"/slug/"snapshots"
+        snapshots=cache/slug/"snapshots"
         return snapshots.is_dir() and any((entry/filename).is_file()
                                           for entry in snapshots.iterdir() if entry.is_dir())
     return {"whisper_small_cache":cached("models--Systran--faster-whisper-small","model.bin"),
@@ -280,7 +281,14 @@ def prepare_apps(args, runtime, ports):
     ffmpeg_path()
     env = dict(RKMMP_AUTH_ROOT=str(home), RKMMP_AUTH_MODE="demo" if demo else "oidc",
                RKMMP_METRICS_INTERNAL="0", STREAMLIT_BROWSER_GATHER_USAGE_STATS="false",
-               RKMMP_LOG_DIR=str(runtime / "logs"))
+               RKMMP_LOG_DIR=str(runtime / "logs"),
+               RKMMP_STORAGE=os.getenv("RKMMP_STORAGE") or str(runtime / "storage"))
+    cache = runtime / "cache"
+    env["HF_HOME"] = os.environ.get("HF_HOME") or str(cache / "huggingface")
+    env["HF_HUB_CACHE"] = (os.environ.get("HF_HUB_CACHE") or os.environ.get("HUGGINGFACE_HUB_CACHE")
+                           or str(Path(env["HF_HOME"]) / "hub"))
+    env["HUGGINGFACE_HUB_CACHE"] = env["HF_HUB_CACHE"]
+    env["TORCH_HOME"] = os.environ.get("TORCH_HOME") or str(cache / "torch")
     if demo:
         env.update(DEEPSEEK_API_KEY="", RKMMP_RAG_PROVIDER="local", HF_HUB_OFFLINE="1",
                    TRANSFORMERS_OFFLINE="1", HF_HUB_DISABLE_IMPLICIT_TOKEN="1")
@@ -331,11 +339,18 @@ class Managed:
             raise InterruptedError("Startup stopped")
         output = self.files.enter_context((self.runtime / "logs" / (name + ".log")).open("wb"))
         env = dict(child_environment(name), TEMP=str(self.runtime / "tmp"),
-                   TMP=str(self.runtime / "tmp"), PYTHONDONTWRITEBYTECODE="1")
+                   TMP=str(self.runtime / "tmp"), TMPDIR=str(self.runtime / "tmp"),
+                   PYTHONDONTWRITEBYTECODE="1")
         env.update(variables)
+        if name in {"worker", "audio", "rag"}:
+            cache = self.runtime / "cache"
+            for key, directory in (("CUDA_CACHE_PATH", "cuda"), ("TRITON_CACHE_DIR", "triton"),
+                                   ("TORCHINDUCTOR_CACHE_DIR", "inductor")):
+                env.setdefault(key, str(cache / directory))
         if name in {"audio", "rag"}:
             env["RKMMP_WEB_STOP_FILE"] = str(self.runtime / (self.state["token"] + "." + name + "-stop"))
             self.state.setdefault("web_metrics", {})[name] = int(env["RKMMP_METRICS_PORT"])
+            self.state["metrics_enabled"] = env.get("RKMMP_METRICS") != "0"
         migration_log = None
         offset = 0
         if name == "grafana":
@@ -361,7 +376,7 @@ class Managed:
             if monotonic() >= next_probe and reachable(*check):
                 if name != "grafana":
                     if name in {"audio", "rag"}:
-                        status = web_readiness(self.state["web_metrics"][name])
+                        status = web_readiness(self.state["web_metrics"][name], metrics=self.state["metrics_enabled"])
                         if status != "healthy":
                             self.state["warnings"].append(f"{name}: exporter {status}")
                     return
@@ -416,7 +431,7 @@ class Managed:
             if name in {"audio", "rag"}:
                 write_atomic(self.runtime / (self.state["token"] + "." + name + "-stop"), b"stop")
                 try:
-                    child.wait(3)
+                    child.wait(7)
                 except subprocess.TimeoutExpired:
                     pass
             if child.poll() is None:
@@ -440,7 +455,9 @@ def supervise(args, runtime, token):
         request = runtime / (token + ".stop")
         try:
             state["process_containment"] = bool(contain_native_processes())
-            local_disk(runtime)
+            local_disk(runtime, args.auth_root)
+            if warning := system_warning():
+                state["system_warning"] = warning
             for name in ("logs", "tmp"):
                 private_path(runtime / name).mkdir(exist_ok=True)
             ports = {name: port + args.offset for name, port in PORTS.items()}
@@ -457,7 +474,7 @@ def supervise(args, runtime, token):
                 files.enter_context(process_lock(protected / "native-stand.lock"))
             apps = prepare_apps(args, runtime, ports)
             if apps:
-                state["models"]=model_presence()
+                state["models"] = model_presence(apps[0][2])
                 if not all(state["models"].values()):
                     state["warnings"].append("Default audio model caches were not confirmed")
                 require_ports({n:p for n,p in ports.items() if n not in {"prometheus","grafana"}})
@@ -511,8 +528,6 @@ def main():
     parser.add_argument("--token", default="", help=argparse.SUPPRESS)
     args = parser.parse_args()
     runtime = private_root(args.runtime.absolute())
-    if os.name == "nt" and runtime.drive.upper() != "D:":
-        parser.error("Use D for runtime data")
     runtime.mkdir(parents=True, mode=0o700, exist_ok=True)
     if args.action == "supervise":
         from src.access import ID
@@ -523,6 +538,7 @@ def main():
     state = read_state(runtime)
     if args.action == "status":
         report = {"phase": state.get("phase","stopped"), "supervisor_active": active(state),
+                  "system_warning": state.get("system_warning"),
                   "warnings": state.get("warnings",[]), "error":state.get("error"),
                   "models": state.get("models", {}), "services": {},
                   "process_containment": state.get("process_containment", False)}
@@ -532,7 +548,7 @@ def main():
             report["services"][name] = dict(active=owned, ready=ready)
             if name in {"audio", "rag"}:
                 port = state.get("web_metrics", {}).get(name)
-                status = web_readiness(port) if ready and port else "unavailable"
+                status = web_readiness(port, metrics=state.get("metrics_enabled", True)) if ready and port else "unavailable"
                 report["services"][name].update(web_ready=ready, exporter=status, ready=status == "healthy")
         print(json.dumps(report))
         return
@@ -553,7 +569,7 @@ def main():
     if active(state):
         print("Already running")
         return
-    local_disk(runtime)
+    local_disk(runtime, args.auth_root)
     token=uuid4().hex
     # Hold a launch lock across spawn so two callers cannot both create a supervisor.
     with process_lock(runtime / "launch.lock"):
@@ -561,14 +577,19 @@ def main():
             print("Already running")
             return
         command=[sys.executable,"-B","-m","src.windows_stand","supervise",*sys.argv[2:],"--token",token]
+        temporary = private_path(runtime / "tmp")
+        supervisor_env = child_environment("supervisor")
+        supervisor_env.update(TMP=str(temporary), TEMP=str(temporary), TMPDIR=str(temporary))
         with (runtime/"supervisor.log").open("wb") as out:
-            subprocess.Popen(command,cwd=ROOT,env=child_environment("supervisor"),stdout=out,stderr=subprocess.STDOUT,stdin=subprocess.DEVNULL,
+            subprocess.Popen(command,cwd=ROOT,env=supervisor_env,stdout=out,stderr=subprocess.STDOUT,stdin=subprocess.DEVNULL,
                              creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
         until=monotonic()+GROUP_READY_SECONDS
         while monotonic()<until:
             observed=read_state(runtime)
             if observed.get("token")==token:
                 if observed["phase"]=="ready":
+                    if observed.get("system_warning"):
+                        print(observed["system_warning"])
                     print("Started")
                     return
                 if observed["phase"]=="failed":

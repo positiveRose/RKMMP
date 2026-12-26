@@ -18,15 +18,22 @@ def main():
     start_metrics_server(health=lambda:readiness(args.component))
     script=ROOT / ("app.py" if args.component=="audio" else "rag_app.py")
     if marker := os.environ.get("RKMMP_WEB_STOP_FILE"):
-        def drain_when_requested():
+        from streamlit.runtime import Runtime
+
+        def stop_when_requested():
             while not Path(marker).is_file():
                 sleep(.2)
-            _stop_logging()
+            while not Runtime.exists():
+                sleep(.1)
+            Runtime.instance().stop()
 
-        Thread(target=drain_when_requested, daemon=True, name="web-log-drain").start()
+        Thread(target=stop_when_requested, daemon=True, name="web-shutdown").start()
     from streamlit.web import cli
     sys.argv=["streamlit","run",str(script),*options]
-    cli.main()
+    try:
+        cli.main()
+    finally:
+        _stop_logging()
 
 
 if __name__=="__main__":

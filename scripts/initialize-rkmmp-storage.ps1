@@ -7,10 +7,10 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath($Path)
 $repo = [IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
-if ($root -notmatch '^D:\\.' -or $root -eq $repo -or
+if ($root -notmatch '^[A-Za-z]:\\.' -or $root -eq $repo -or
     $repo.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase) -or
     $root.StartsWith($repo + '\', [StringComparison]::OrdinalIgnoreCase)) {
-    throw 'Choose a dedicated directory on D: outside the repository.'
+    throw 'Choose a dedicated local directory outside the repository.'
 }
 $parent = [IO.DirectoryInfo]::new([IO.Path]::GetDirectoryName($root))
 if (!$parent.Exists) { throw 'The parent directory must already exist.' }

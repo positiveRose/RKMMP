@@ -79,6 +79,7 @@ oauth-credentials*.json
 secrets/
 checkpoints/
 .cache/
+/cache/
 .coverage
 htmlcov/
 build/

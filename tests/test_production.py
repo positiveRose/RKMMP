@@ -401,3 +401,35 @@ def test_worker_environment_does_not_include_unrelated_credentials(tmp_path, mon
 
     with pytest.raises(WorkerFailure):
         run_stage("transcription", "fixture.wav", Settings(device="cpu"), tmp_path, [], runner=simulate)
+
+
+def test_shutdown_waits_for_inflight_log(registry, monkeypatch, tmp_path, request):
+    monkeypatch.setenv("RKMMP_LOG_DIR", str(tmp_path))
+    # Do not replace a queue while an earlier test's consumer is still alive.
+    telemetry._stop_logging()
+    assert telemetry._log_thread is None or not telemetry._log_thread.is_alive()
+    telemetry._log_thread = None
+    telemetry._log_stop.clear()
+    def restart():
+        telemetry._stop_logging()
+        telemetry._log_thread = None
+        telemetry._log_stop.clear()
+    request.addfinalizer(restart)
+    entered, finish = Event(), Event()
+
+    def operation():
+        with telemetry.observe("store"):
+            entered.set()
+            assert finish.wait(5)
+
+    with ThreadPoolExecutor(2) as pool:
+        active = pool.submit(operation)
+        assert entered.wait(5)
+        stopping = pool.submit(telemetry._stop_logging)
+        assert not telemetry._log_stop.wait(.1)
+        finish.set()
+        active.result(timeout=5)
+        stopping.result(timeout=5)
+    assert not telemetry._log_thread.is_alive()
+    assert len(next(tmp_path.glob("*.jsonl")).read_text(encoding="utf-8").splitlines()) == 1
+    assert ("log_write_failures_total", ()) not in registry.series

@@ -18,6 +18,7 @@ from zipfile import ZipFile
 from uuid import uuid4
 
 from src.access import private_path, private_root
+from src.storage_space import Requirement, check_space, system_warning
 from src.audio_checkpoint import process_lock, write_atomic
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -138,8 +139,7 @@ def install(root, name, local_archive=None):
         if target.exists():
             installed(root, name)
             return
-        if shutil.disk_usage(root).free < 4 * 1024**3:
-            raise RuntimeError("Not enough staging space for portable monitoring")
+        check_space(Requirement(root, 4 * 1024**3))
         downloads = private_path(root / "archives")
         downloads.mkdir(exist_ok=True)
         archive = private_path(downloads / url.rsplit("/", 1)[-1])
@@ -323,8 +323,8 @@ def main():
     parser.add_argument("--archive",type=Path)
     args=parser.parse_args()
     root=private_root(args.root.absolute())
-    if os.name=="nt" and (root.drive.upper()!="D:" or shutil.disk_usage("C:/").free<5*1024**3):
-        parser.error("Use D and keep the 5 GiB system reserve")
+    if warning := system_warning():
+        print(warning)
     if args.archive and args.component=="all":
         parser.error("Supply a local archive per component")
     root.mkdir(parents=True,mode=0o700,exist_ok=True)

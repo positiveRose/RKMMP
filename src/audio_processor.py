@@ -11,9 +11,8 @@ SUPPORTED = {'.wav', '.mp3', '.m4a', '.flac', '.mp4', '.mkv'}
 def ffmpeg_path():
     custom = os.getenv('FFMPEG_PATH')
     if custom:
-        from config import project_path
-
-        custom = str(project_path(custom))
+        # Resolving the executable must not initialize caches or load dotenv.
+        custom = str(Path(__file__).resolve().parents[1] / Path(custom).expanduser())
         if not Path(custom).is_file():
             raise RuntimeError('FFMPEG_PATH указывает на отсутствующий файл.')
         return custom

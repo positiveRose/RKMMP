@@ -1,5 +1,6 @@
 ﻿"""Native lifecycle guards and monitoring artifact provenance."""
 import builtins
+from pathlib import Path
 import os
 import socket
 import subprocess
@@ -363,3 +364,48 @@ def test_child_environment_is_scoped(monkeypatch):
         env = child_environment(name)
         assert [k for k, v in env.items() if v == marker] == [
             "DEEPSEEK_API_KEY" if name == "rag" else "HF_TOKEN"]
+
+
+def test_compose_monitoring_targets_match_profile():
+    import yaml
+
+    def read(name):
+        return yaml.safe_load((stand.ROOT / name).read_text(encoding="utf-8"))
+
+    for name, targets in (("compose.yaml", {"rkmmp_rag"}),
+                          ("compose.speech.yaml", {"rkmmp_audio", "rkmmp_rag", "rkmmp_worker"})):
+        command = read(name)["services"]["prometheus"]["command"]
+        config = next(item for item in command if item.startswith("--config.file=")).split("/")[-1]
+        assert {item["job_name"] for item in read("deploy/prometheus/" + config)["scrape_configs"]} == targets
+
+
+def test_grafana_detects_changed_panel_expression():
+    from src.windows_monitoring_check import panel_sources
+    from copy import deepcopy
+
+    dashboard = {"panels": [{"id": 1, "targets": [{"refId": "A", "expr": "up"}]}]}
+    changed = deepcopy(dashboard)
+    changed["panels"][0]["targets"][0]["expr"] = "down"
+    assert panel_sources(dashboard) != panel_sources(changed)
+
+
+def test_native_temp_is_runtime_volume(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(stand, "check_space", lambda *targets: seen.extend(targets))
+    stand.local_disk(tmp_path)
+    assert [item.path for item in seen] == [tmp_path, tmp_path / "tmp"]
+
+
+def test_native_cache_defaults_stay_in_runtime(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    for name in ("HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "TORCH_HOME"):
+        monkeypatch.delenv(name, raising=False)
+    fixture = tmp_path / "fixture.exe"
+    fixture.touch()
+    monkeypatch.setenv("FFMPEG_PATH", str(fixture))
+    args = SimpleNamespace(profile="demo", auth_root=None, cpu_only=True)
+    apps = stand.prepare_apps(args, tmp_path, stand.PORTS)
+    for _, _, env, _ in apps:
+        assert Path(env["HF_HUB_CACHE"]) == tmp_path / "cache" / "huggingface" / "hub"
+        assert Path(env["TORCH_HOME"]) == tmp_path / "cache" / "torch"
+    assert not any(stand.model_presence(apps[0][2]).values())

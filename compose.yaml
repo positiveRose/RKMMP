@@ -61,7 +61,7 @@ services:
     image: prom/prometheus:v3.5.0
     profiles: [monitoring]
     restart: on-failure:5
-    command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.path=/prometheus", "--storage.tsdb.retention.time=15d", "--storage.tsdb.retention.size=1GB"]
+    command: ["--config.file=/etc/prometheus/prometheus-rag.yml", "--storage.tsdb.path=/prometheus", "--storage.tsdb.retention.time=15d", "--storage.tsdb.retention.size=1GB"]
     volumes:
       - ./deploy/prometheus:/etc/prometheus:ro
       - metrics:/prometheus

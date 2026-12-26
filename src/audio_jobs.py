@@ -11,6 +11,7 @@ from uuid import uuid4
 from src.access import ID, Denied, forbid, private_path
 from src.audio_processor import SUPPORTED
 from src.rag.documents import safe_name
+from src.storage_space import MIB, Requirement, SpaceError, check_space, temporary_storage
 
 ACTIVE = ("queued", "running", "retry_wait")
 STAGES = ("prepare", "diarization", "transcription", "alignment", "export")
@@ -46,7 +47,7 @@ class Limits:
         if (any(type(x) is not int or x < 1 for x in asdict(self).values())
                 or self.lease < 3 or self.lease >= self.deadline or self.attempts > 3
                 or self.stage_timeout > self.deadline or self.running > 8
-                or self.duration > 14400 or self.upload_mib > 512):
+                or self.duration > 14400 or self.upload_mib > 512 or self.reserve_mib > 2**40):
             raise ValueError("Invalid audio queue limits")
 
     @classmethod
@@ -107,6 +108,7 @@ class AudioQueue:
                 created REAL NOT NULL, updated REAL NOT NULL, ready REAL NOT NULL,
                 started REAL, done REAL, deadline REAL, lease REAL, heartbeat REAL, result TEXT, worker TEXT,
                 cancel_requested INTEGER NOT NULL DEFAULT 0, UNIQUE(owner,request))""")
+            self._upload_table(db)
             db.execute("CREATE INDEX IF NOT EXISTS audio_owner_time ON audio_jobs(owner,created DESC)")
             db.execute("CREATE INDEX IF NOT EXISTS audio_ready ON audio_jobs(status,ready,created)")
             db.execute("CREATE INDEX IF NOT EXISTS audio_lease ON audio_jobs(status,lease)")
@@ -160,6 +162,12 @@ class AudioQueue:
                       ON CONFLICT(kind,bucket) DO UPDATE SET count=count+1,total=total+excluded.total""",
                    (kind, bucket, seconds))
 
+    @staticmethod
+    def _upload_table(db):
+        db.execute("""CREATE TABLE IF NOT EXISTS audio_uploads (
+            id TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES users(id),
+            bytes INTEGER NOT NULL CHECK(bytes>0), created REAL NOT NULL)""")
+
     def _capacity(self, db, owner, reserve):
         now = self.clock()
         waiting = db.execute("SELECT count(*) FROM audio_jobs WHERE status IN ('queued','retry_wait')").fetchone()[0]
@@ -167,19 +175,29 @@ class AudioQueue:
                               AND status IN ('queued','running','retry_wait')""", (owner,)).fetchone()[0]
         recent = db.execute("SELECT count(*) FROM audio_jobs WHERE owner=? AND created>?",
                             (owner, now - 60)).fetchone()[0]
+        # An upload holds its source allowance while writing outside the SQLite lock.
+        # Its workspace is reserved once, when the job becomes visible.
+        self._upload_table(db)
+        uploading, = db.execute("SELECT coalesce(sum(bytes),0) FROM audio_uploads").fetchone()
         if waiting >= self.limits.pending or owned >= self.limits.per_owner:
             raise JobRejected("queue_full")
         if recent >= self.limits.per_minute:
             raise JobRejected("rate_limit")
         reserved = db.execute("SELECT coalesce(sum(reserve),0) FROM audio_jobs WHERE status IN "
                               "('queued','running','retry_wait')").fetchone()[0]
-        if self.disk_free() < self.limits.reserve_mib * 1024**2 + reserved + reserve:
-            raise JobRejected("disk")
+        self.check_storage(reserved + uploading + reserve)
 
     def disk_free(self):
-        if os.name == "nt" and Path("C:/").exists() and shutil.disk_usage("C:/").free < 5 * 1024**3:
-            return 0
         return shutil.disk_usage(self.accounts.root).free
+
+    def check_storage(self, additional=0):
+        root = self.accounts.root
+        try:
+            check_space(Requirement(root, self.limits.reserve_mib * MIB, additional),
+                        temporary_storage(),
+                        available=lambda path: self.disk_free() if path == root else shutil.disk_usage(path).free)
+        except SpaceError:
+            raise JobRejected("disk") from None
 
     def submit(self, identity, name, payload, settings, request=None, *, correlation_id=None):
         if not 0 < len(payload) <= self.limits.upload_mib * 1024**2:
@@ -195,32 +213,41 @@ class AudioQueue:
         request = request or sha256((digest + suffix + encoded).encode()).hexdigest()
         if not 1 <= len(request) <= 128:
             raise JobRejected("request")
-        # Do not keep the accounts writer lock across a potentially slow upload.
-        with self.accounts.connection() as db:
+        # Reserve source bytes before writing. A crash leaves a durable record
+        # and a uniquely named pending file, never a published partial job.
+        job = correlation_id if isinstance(correlation_id, str) and ID.fullmatch(correlation_id) else uuid4().hex
+        reserved = self.limits.workspace_bytes
+        rejection = None
+        with self.accounts.connection(write=True) as db:
             self.check_schema(db)
             owner = self.accounts._principal(db, identity).id
             existing = self._existing(db, owner, request, digest, encoded, suffix)
             if existing:
                 return existing
-        reserved = self.limits.workspace_bytes
-        if self.disk_free() < self.limits.reserve_mib * 1024**2 + len(payload) + reserved:
-            with self.accounts.connection(write=True) as db:
-                self._event(db, "rejected_disk")
-            raise JobRejected("disk")
-        job = correlation_id if isinstance(correlation_id, str) and ID.fullmatch(correlation_id) else uuid4().hex
-        home = self.job_root(owner, job)
-        home.mkdir(parents=True, mode=0o700, exist_ok=False)
+            try:
+                self._capacity(db, owner, reserved + len(payload))
+            except JobRejected as error:
+                rejection = error
+                self._event(db, "rejected_" + error.code)
+            else:
+                home = self.job_root(owner, job)
+                if home.exists():
+                    raise JobRejected("request_conflict")
+                db.execute("INSERT INTO audio_uploads VALUES (?,?,?,?)", (job, owner, len(payload), self.clock()))
+        if rejection:
+            raise rejection
         pending = home / "source.pending"
         source = home / ("source" + suffix)
-        keep = False
+        keep = created = False
         try:
+            home.mkdir(parents=True, mode=0o700, exist_ok=False)
+            created = True
             with pending.open("xb") as file:
                 file.write(payload)
                 file.flush()
                 os.fsync(file.fileno())
             pending.rename(source)
             sync_directory(home)
-            rejection = None
             with self.accounts.connection(write=True) as db:
                 self.check_schema(db)
                 if self.accounts._principal(db, identity).id != owner:
@@ -228,8 +255,9 @@ class AudioQueue:
                 existing = self._existing(db, owner, request, digest, encoded, suffix)
                 if existing:
                     return existing
+                if db.execute("DELETE FROM audio_uploads WHERE id=? AND owner=?", (job, owner)).rowcount != 1:
+                    raise JobRejected("request_conflict")
                 try:
-                    # Free space now already excludes the staged source bytes.
                     self._capacity(db, owner, reserved)
                 except JobRejected as error:
                     rejection = error
@@ -250,9 +278,12 @@ class AudioQueue:
             return job
         finally:
             if not keep:
-                pending.unlink(missing_ok=True)
-                source.unlink(missing_ok=True)
-                home.rmdir()
+                if created:
+                    pending.unlink(missing_ok=True)
+                    source.unlink(missing_ok=True)
+                    home.rmdir()
+                with self.accounts.connection(write=True) as db:
+                    db.execute("DELETE FROM audio_uploads WHERE id=? AND owner=?", (job, owner))
 
     @staticmethod
     def _existing(db, owner, request, digest, encoded, suffix):
@@ -264,14 +295,24 @@ class AudioQueue:
             return existing[0]
         return None
 
-    def list(self, identity, limit=50, *, completed_only=False):
+    def list(self, identity, limit=50, *, completed_only=False, offset=0):
+        if type(offset) is not int or not 0 <= offset < 2**63:
+            raise ValueError("Invalid job offset")
         with self.accounts.connection() as db:
             self.check_schema(db)
             owner = self.accounts._principal(db, identity).id
             clause = "AND status='completed'" if completed_only else ""
             return [Job(*row) for row in db.execute(
-                f"SELECT {_COLUMN_NAMES} FROM audio_jobs WHERE owner=? {clause} ORDER BY created DESC LIMIT ?",
-                (owner, min(200, max(1, limit))))]
+                f"SELECT {_COLUMN_NAMES} FROM audio_jobs WHERE owner=? {clause} ORDER BY created DESC, id DESC LIMIT ? OFFSET ?",
+                (owner, min(200, max(1, limit)), offset))]
+
+    def count(self, identity, *, completed_only=False):
+        with self.accounts.connection() as db:
+            self.check_schema(db)
+            owner = self.accounts._principal(db, identity).id
+            clause = "AND status='completed'" if completed_only else ""
+            return db.execute(f"SELECT count(*) FROM audio_jobs WHERE owner=? {clause}",
+                              (owner,)).fetchone()[0]
 
     def get(self, identity, key):
         with self.accounts.connection() as db:
@@ -297,12 +338,14 @@ class AudioQueue:
     def retry(self, identity, key):
         with self.accounts.connection(write=True) as db:
             owner = self.accounts._principal(db, identity).id
-            row = db.execute("SELECT status,manual_retries,reserve FROM audio_jobs WHERE owner=? AND id=?",
+            row = db.execute("SELECT status,manual_retries,reserve,settings FROM audio_jobs WHERE owner=? AND id=?",
                              (owner,key)).fetchone()
             if not row:
                 forbid()
             if row[:2] != ("failed",0):
                 raise JobRejected("retry_unavailable")
+            if os.getenv("RKMMP_AUDIO_CPU_ONLY") == "1" and json.loads(row[3])["device"] == "cuda":
+                raise JobRejected("config")
             self._capacity(db, owner, row[2])
             now = self.clock()
             db.execute("""UPDATE audio_jobs SET status='queued', ready=?, updated=?, done=NULL, error=NULL,

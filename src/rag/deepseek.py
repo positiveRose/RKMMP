@@ -154,7 +154,7 @@ class DeepSeek:
             attempt, cached = self.ledger.reserve(job, len(body) + FRAMING_ESTIMATE, max_tokens,
                                                   group=group, role=self.role)
             if cached is not None:
-                return validator(cached["content"]), cached
+                return validator(cached["content"]), dict(cached, cache_hit=True)
             if authorize is not None:
                 try:
                     authorize()

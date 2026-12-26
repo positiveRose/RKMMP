@@ -61,8 +61,7 @@ class Worker:
         try:
             with correlation(job.id):
                 source=self.queue.input_file(job)
-                if self.queue.disk_free()<self.queue.limits.reserve_mib*1024**2:
-                    raise JobRejected("disk")
+                self.queue.check_storage()
                 if checksum(source)!=job.digest:
                     raise ValueError("Source checksum differs")
                 settings=Settings(**json.loads(job.settings))

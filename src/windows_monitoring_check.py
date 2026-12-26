@@ -72,6 +72,16 @@ def check_prometheus(runtime,state,port):
     raise RuntimeError("Timed out waiting for scrape and matching values")
 
 
+def panel_sources(dashboard):
+    def datasource(item):
+        source = item.get("datasource") or {}
+        return source.get("type"), source.get("uid")
+
+    return sorted((panel["id"], datasource(panel), sorted(
+        (target["refId"], target["expr"], datasource(target))
+        for target in panel.get("targets", []))) for panel in dashboard["panels"])
+
+
 def grafana_provisioned(runtime, port, *, deadline=None, prometheus_port=None):
     # The bootstrap credential exists only in the ACL-protected native runtime directory.
     password=private_path(runtime/"grafana"/"private"/"bootstrap").read_bytes().strip()
@@ -97,7 +107,8 @@ def grafana_provisioned(runtime, port, *, deadline=None, prometheus_port=None):
     for file in files:
         local=json.loads(file.read_text(encoding="utf-8"))
         remote = read("/api/dashboards/uid/" + local["uid"])
-        if remote["dashboard"]["title"]!=local["title"] or len(remote["dashboard"]["panels"])!=len(local["panels"]):
+        actual = remote["dashboard"]
+        if actual["title"] != local["title"] or panel_sources(actual) != panel_sources(local):
             raise ValueError("Provisioned dashboard mismatch")
     return auth, files
 

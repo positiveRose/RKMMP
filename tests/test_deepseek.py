@@ -757,3 +757,32 @@ def test_deadline_before_transport_does_not_send(tmp_path, monkeypatch):
     with pytest.raises(DeepSeekError, match="deadline"):
         client.complete(("system", "question"), 64, json.loads, "test", authorize=authorize)
     assert not observed and not ledger.pending()
+
+
+def test_cache_does_not_close_half_open_circuit(tmp_path):
+    from src.resilience import Circuit
+    clock = [1]
+    circuit = Circuit("deepseek", threshold=1, cooldown=1, clock=lambda: clock[0])
+    client, _, calls = transport(tmp_path, [envelope(reply()), HTTPError(URL, 503, "", {}, BytesIO())])
+    answer(client, hits())
+    with pytest.raises(InvalidAnswer):
+        circuit.run(lambda: answer(client, hits(), scope="other"))
+    clock[0] += 2
+    result = circuit.run(lambda: answer(client, hits()), cached=lambda x: x[1].completion.get("cache_hit"))
+    assert result[0].status == "answered" and len(calls) == 2
+    assert circuit.open_until is not None and not circuit.probe
+
+
+def test_local_empty_answer_does_not_confirm_provider_recovery(tmp_path):
+    from src.resilience import Circuit
+    clock = [0]
+    circuit = Circuit("deepseek", threshold=1, cooldown=1, clock=lambda: clock[0])
+    client, _, calls = transport(tmp_path, [HTTPError(URL, 503, "", {}, BytesIO())])
+    with pytest.raises(InvalidAnswer):
+        circuit.run(lambda: answer(client, hits()))
+    clock[0] += 2
+    generator = AnswerGenerator(DeepSeekBackend(client, "test"), GEN_OUTPUT)
+    result = circuit.run(lambda: generator.generate("fixture", []),
+                         cached=lambda value: value[1].completion is None)
+    assert result[0].status == "insufficient" and len(calls) == 1
+    assert circuit.open_until is not None and not circuit.probe
