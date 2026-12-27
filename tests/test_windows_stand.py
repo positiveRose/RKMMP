@@ -292,9 +292,8 @@ def test_compose_separates_log_paths_at_equal_pid():
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows directory ACL")
-def test_private_acl_is_inherited_and_reopen_is_read_only(tmp_path, monkeypatch):
+def test_private_acl_is_inherited_and_reopen_is_read_only(tmp_path, monkeypatch, powershell_probe):
     from base64 import b64decode, b64encode
-    from src.child_environment import child_environment, powershell
 
     directory = monitoring.writable_private_folder(tmp_path / "folder with spaces")
     (directory / "child").mkdir()
@@ -305,7 +304,11 @@ $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
 $type = [Security.Principal.SecurityIdentifier]
 foreach ($p in @($env:RKMMP_ACL_TARGET, ($env:RKMMP_ACL_TARGET + '\\child'),
                 ($env:RKMMP_ACL_TARGET + '\\child\\sample'))) {
-    $acl = Get-Acl -LiteralPath $p
+    if ([IO.Directory]::Exists($p)) {
+        $acl = [IO.Directory]::GetAccessControl($p)
+    } else {
+        $acl = [IO.File]::GetAccessControl($p)
+    }
     $rules = @($acl.GetAccessRules($true, $true, $type))
     if ($rules.Count -ne 1 -or !$rules[0].IdentityReference.Equals($sid) -or
         $rules[0].FileSystemRights -ne 'FullControl' -or $rules[0].AccessControlType -ne 'Allow') { exit 1 }
@@ -315,9 +318,7 @@ foreach ($p in @($env:RKMMP_ACL_TARGET, ($env:RKMMP_ACL_TARGET + '\\child'),
 }
 """
     run = subprocess.run
-    result = run([powershell(), "-NoProfile", "-NonInteractive", "-Command", check],
-                 env=dict(child_environment("acl"), RKMMP_ACL_TARGET=str(directory)),
-                 capture_output=True, timeout=20)
+    result = powershell_probe(check, cwd=tmp_path, RKMMP_ACL_TARGET=str(directory))
     assert result.returncode == 0
 
     def reject_write(command, **kwargs):
