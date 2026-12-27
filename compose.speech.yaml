@@ -1,0 +1,4 @@
+# Enable the additional scrape targets only with the speech profile.
+services:
+  prometheus:
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.path=/prometheus", "--storage.tsdb.retention.time=15d", "--storage.tsdb.retention.size=1GB"]

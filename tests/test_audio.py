@@ -52,3 +52,14 @@ def test_unique_conversion(wav, tmp_path):
     a, _ = prepare_audio(wav, tmp_path / 'converted')
     b, _ = prepare_audio(wav, tmp_path / 'converted')
     assert a != b
+
+
+def test_standalone_ffmpeg_discards_unused_diagnostics(wav, tmp_path, monkeypatch):
+    def simulate(command, **options):
+        assert options.get("stdout") == options.get("stderr") == subprocess.DEVNULL
+        assert not options.get("capture_output")
+        return subprocess.CompletedProcess(command, 1)
+
+    monkeypatch.setattr("src.audio_processor.subprocess.run", simulate)
+    with pytest.raises(RuntimeError):
+        prepare_audio(wav, tmp_path / "converted")

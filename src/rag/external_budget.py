@@ -42,6 +42,8 @@ class Policy:
 
     def cost(self, input_tokens, output_tokens):
         """Round estimated USD up to integer billionths, assuming all input misses cache."""
+        if any(type(n) is not int or n < 0 for n in (input_tokens, output_tokens)):
+            raise ValueError("Некорректное количество токенов")
         return ceil((input_tokens * self.input_usd_per_million
                      + output_tokens * self.output_usd_per_million) * 1000)
 
@@ -212,6 +214,9 @@ class Ledger:
             FROM accounting WHERE blocking ORDER BY id""")]
 
     def reserve(self, job, estimate, max_tokens, *, group="", role="generator"):
+        if type(max_tokens) is not int or max_tokens < 1:
+            raise ValueError("Нужен положительный лимит выхода")
+        cost = self.policy.cost(estimate, max_tokens)
         with self.transaction() as db:
             self.configure(db)
             cached = db.execute("SELECT result FROM attempt WHERE job=? AND state='succeeded'",
@@ -228,7 +233,6 @@ class Ledger:
             ).fetchone()
             if total >= self.policy.max_attempts:
                 raise BudgetError("Исчерпан лимит внешних попыток")
-            cost = self.policy.cost(estimate, max_tokens)
             if spent + cost > int(self.policy.max_usd * 10**9):
                 raise BudgetError("Следующая попытка превышает оценочный лимит USD")
             row = db.execute("""INSERT INTO attempt(job,state,started,reserved,group_name,role)

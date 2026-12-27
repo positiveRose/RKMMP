@@ -1,0 +1,2 @@
+-r requirements-core.txt
+streamlit[auth]==1.67.0

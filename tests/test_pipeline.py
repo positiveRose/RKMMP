@@ -105,3 +105,15 @@ def test_timeout_does_not_accept_partial_result(tmp_path):
         with pytest.raises(RuntimeError, match='4'):
             run_stage('transcription', 'audio.wav', Settings(device='cpu'), tmp_path, [])
     assert (tmp_path / 'transcription_cpu_error.txt').is_file()
+
+
+def test_expired_deadline_does_not_start_cpu(tmp_path):
+    calls = []
+
+    def expired(command, **kwargs):
+        calls.append(command[-1])
+        raise TimeoutError()
+
+    with pytest.raises(TimeoutError):
+        run_stage("transcription", "audio.wav", Settings(device="auto"), tmp_path, [], runner=expired)
+    assert calls == ["cuda"]

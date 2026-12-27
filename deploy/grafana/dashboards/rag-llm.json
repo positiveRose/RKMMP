@@ -1,0 +1,333 @@
+{
+  "uid": "rkmmp-rag-llm",
+  "title": "RAG & LLM",
+  "schemaVersion": 39,
+  "timezone": "browser",
+  "refresh": "30s",
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Retrieval P95",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "rkmmp-prom"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "noValue": "No samples"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95,sum by (le,backend)(rate(rkmmp_retrieval_duration_seconds_bucket[5m])))",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "rkmmp-prom"
+          }
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Generation P95",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "rkmmp-prom"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "noValue": "No samples"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95,sum by (le,backend)(rate(rkmmp_generation_duration_seconds_bucket[5m])))",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "rkmmp-prom"
+          }
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Retrieved result count",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "rkmmp-prom"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "No samples"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95,sum by (le,backend)(rate(rkmmp_retrieval_results_bucket[5m])))",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "rkmmp-prom"
+          }
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Empty results",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "rkmmp-prom"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "No samples"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "increase(rkmmp_empty_results_total[15m])",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "rkmmp-prom"
+          }
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Answer statuses",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "rkmmp-prom"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "No samples"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "increase(rkmmp_answers_total[15m])",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "rkmmp-prom"
+          }
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Prompt tokens",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "rkmmp-prom"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "No samples"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "increase(rkmmp_llm_input_tokens_total[15m])",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "rkmmp-prom"
+          }
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "Output tokens",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "rkmmp-prom"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "No samples"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "increase(rkmmp_llm_output_tokens_total[15m])",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "rkmmp-prom"
+          }
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "title": "Provider failures",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "rkmmp-prom"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "No samples"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "increase(rkmmp_llm_failures_total[15m])",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "rkmmp-prom"
+          }
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "title": "Fallbacks",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "rkmmp-prom"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 32,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "No samples"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "increase(rkmmp_fallbacks_total[15m])",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "rkmmp-prom"
+          }
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "title": "Generation circuit state",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "rkmmp-prom"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 32,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "No samples"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rkmmp_circuit_state",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "rkmmp-prom"
+          }
+        }
+      ]
+    }
+  ]
+}

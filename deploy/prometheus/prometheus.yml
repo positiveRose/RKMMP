@@ -1,0 +1,11 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+rule_files: ["alerts.yml"]
+scrape_configs:
+  - job_name: rkmmp_rag
+    static_configs: [{targets: ["rag:9464"]}]
+  - job_name: rkmmp_audio
+    static_configs: [{targets: ["audio:9464"]}]
+  - job_name: rkmmp_worker
+    static_configs: [{targets: ["worker:9464"]}]

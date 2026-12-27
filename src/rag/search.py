@@ -1,5 +1,5 @@
 """Deterministic chunking, BM25, exact cosine search and rank fusion."""
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from math import isfinite, log1p
@@ -63,6 +63,9 @@ def split_document(doc, config, offsets=None):
         points = [b.start for b in doc.blocks] + [m.end() for m in SENTENCE.finditer(doc.text)]
         boundaries = {bisect_right(starts, pos) - 1 for pos in points}
     chunks = []
+    # Blocks are emitted in text order by assemble, including empty rows.
+    block_starts = [block.start for block in doc.blocks]
+    block_ends = [block.end for block in doc.blocks]
     first = 0
     last = len(starts) - 1
     while first < last:
@@ -75,7 +78,7 @@ def split_document(doc, config, offsets=None):
                      config.revision, start, end]
         chunks.append(Chunk(digest(json.dumps(signature).encode()), doc.id, doc.version,
                             doc.source or doc.name, start, end, doc.text[start:end],
-                            tuple(b for b in doc.blocks if b.start < end and b.end > start),
+                            doc.blocks[bisect_right(block_ends, start):bisect_left(block_starts, end)],
                             config))
         if stop == last:
             break
