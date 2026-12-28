@@ -7,6 +7,24 @@ def overlap(a, b):
     return max(0.0, min(a.end, b.end) - max(a.start, b.start))
 
 
+def bounded_speakers(diarization, duration, diagnostics):
+    """Keep raw hypotheses intact; clip only the intervals used in the dialogue."""
+    def bounded(name):
+        turns = []
+        for raw in diarization[name]:
+            turn = Turn(**raw)
+            if turn.end > duration:
+                code = "turn_time_invalid" if turn.start >= duration else "turn_time_clipped"
+                diagnostics.append({"code": code, "start": turn.start, "end": turn.end, "track": name})
+                if turn.start >= duration:
+                    continue
+                turn.end = duration
+            turns.append(turn)
+        return turns
+
+    return normalize_speakers(bounded("regular"), bounded("exclusive"))
+
+
 def normalize_speakers(regular: list[Turn], exclusive: list[Turn]):
     mapping = {}
     for turn in sorted(regular + exclusive, key=lambda t: (t.start, t.end, t.speaker)):
@@ -37,7 +55,7 @@ def overlapping_intervals(turns: list[Turn]):
     return result
 
 
-def assign(item, turns, min_coverage):
+def assign(item, turns, min_coverage, *, segment_tracks=None):
     # Union intervals per speaker, so duplicate tracks cannot inflate coverage.
     intervals = {}
     for t in turns:
@@ -55,13 +73,18 @@ def assign(item, turns, min_coverage):
         return None, True
     if len(ranked) > 1 and abs(scores[ranked[0]] - scores[ranked[1]]) < 1e-6:
         return None, True
-    return ranked[0], False
+    speaker = ranked[0]
+    # A whole segment crossing a speaker boundary lacks word-level evidence.
+    uncertain = segment_tracks is not None and any(
+        t.speaker != speaker and overlap(item, t) for t in segment_tracks)
+    return speaker, uncertain
 
 
 def align(transcript: list[TranscriptSegment], regular: list[Turn], exclusive: list[Turn],
           merge_gap: float = 0.8, min_coverage: float = 0.5, diagnostics=None):
     turns = exclusive or regular
     overlaps = overlapping_intervals(regular)
+    segment_tracks = regular + exclusive
     result = []
     previous_segment = None
     for segment in sorted(transcript, key=lambda s: s.start):
@@ -73,7 +96,8 @@ def align(transcript: list[TranscriptSegment], regular: list[Turn], exclusive: l
         for index, item in enumerate(segment.words if use_words else [segment]):
             if not item.text.strip():
                 continue
-            speaker, uncertain = assign(item, turns, min_coverage)
+            speaker, uncertain = assign(item, turns, min_coverage,
+                                        segment_tracks=None if use_words else segment_tracks)
             overlapping = sorted({s for o in overlaps if o['start'] < item.end and o['end'] > item.start for s in o['speakers']})
             text = parts[index] if use_words else item.text.strip()
             word = asdict(item) if use_words else None

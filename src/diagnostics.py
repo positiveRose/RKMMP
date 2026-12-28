@@ -1,6 +1,11 @@
 """Diagnostics describe model output, never reconstruct missing speech or identities."""
 
+from src.models import word_text_parts
+
+
 MESSAGES = {
+    'turn_time_clipped': 'Акустический интервал ограничен длительностью записи.',
+    'turn_time_invalid': 'Акустический интервал за пределами записи исключён из сопоставления.',
     'segment_time_invalid': 'Текст ASR сохранён без привязки ко времени: границы сегмента непригодны.',
     'segment_time_clipped': 'Границы ASR-сегмента ограничены длительностью записи.',
     'word_time_clipped': 'Границы слова ограничены границами ASR-сегмента.',
@@ -18,10 +23,15 @@ def diagnostic_messages(items):
 
 def uncovered_turns(turns, segments, duration):
     """Subtract ASR coverage (including segment fallback) from acoustic hypotheses."""
+    coverage = []
+    for segment in segments:
+        if segment.text.strip():
+            coverage.extend(segment.words if word_text_parts(segment) is not None else [segment])
+    coverage.sort(key=lambda item: item.start)
     result = []
     for turn in turns:
         cursor, end = turn.start, min(duration, turn.end)
-        for segment in sorted(segments, key=lambda s: s.start):
+        for segment in coverage:
             if segment.end <= cursor or segment.start >= end:
                 continue
             if segment.start > cursor:

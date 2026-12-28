@@ -16,9 +16,9 @@ import uuid
 
 from config import ROOT, Settings, OUTPUTS
 from accept_sample import clean, inspect_dialogue, save, sha
-from src.alignment import align, normalize_speakers, overlapping_intervals
+from src.alignment import align, bounded_speakers, overlapping_intervals
 from src.document_export import export_documents
-from src.models import Dialogue, TranscriptSegment, Turn, Word
+from src.models import Dialogue, TranscriptSegment, Word
 from src.diagnostics import result_diagnostics
 
 
@@ -67,9 +67,9 @@ def main():
         diar = auto if mode == 'auto' else worker('diarization', mode_settings)
         folder = session / mode
         folder.mkdir()
-        regular, exclusive, speakers = normalize_speakers([Turn(**t) for t in diar['regular']], [Turn(**t) for t in diar['exclusive']])
         segments = [TranscriptSegment(s['start'], s['end'], s['text'], [Word(**w) for w in s['words']]) for s in transcription['segments']]
         diagnostics = list(transcription.get('diagnostics', []))
+        regular, exclusive, speakers = bounded_speakers(diar, old['preflight']['duration_seconds'], diagnostics)
         aligned = align(segments, regular, exclusive, settings.merge_gap, settings.min_speaker_coverage, diagnostics)
         details = result_diagnostics(transcription, segments, regular, old['preflight']['duration_seconds'], diagnostics)
         dialogue = Dialogue(source.name, transcription['language'], old['preflight']['duration_seconds'],

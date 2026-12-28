@@ -11,11 +11,14 @@ import uuid
 from config import ROOT, Settings, OUTPUTS
 from src.audio_processor import prepare_audio
 from src.audio_checkpoint import MAX_SESSION_EXPORT
-from src.alignment import align, normalize_speakers, overlapping_intervals
-from src.models import Dialogue, TranscriptSegment, Turn, Word
+from src.alignment import align, bounded_speakers, overlapping_intervals
+from src.models import Dialogue, TranscriptSegment, Word
 from src.document_export import export_documents
 from src.diagnostics import result_diagnostics
 from src.observability import device_fallback, observe
+
+
+ALIGNMENT_REVISION = 2
 
 
 class WorkerFailure(RuntimeError):
@@ -115,7 +118,6 @@ def _process_recording(source, settings, progress, source_name, measurement, out
         measurement.audio(duration)
         progress(15, 'Акустическая диаризация Community-1')
         diar = model_stage('diarization', {'regular', 'exclusive', 'device'})
-        regular, exclusive, speakers = normalize_speakers([Turn(**t) for t in diar['regular']], [Turn(**t) for t in diar['exclusive']])
         progress(50, 'Распознавание русской речи faster-whisper')
         transcription = model_stage('transcription', {'segments', 'language', 'device', 'compute_type'})
         progress(85, 'Сопоставление слов и говорящих')
@@ -123,6 +125,7 @@ def _process_recording(source, settings, progress, source_name, measurement, out
         def aligned_dialogue():
             segments = [TranscriptSegment(s['start'], s['end'], s['text'], [Word(**w) for w in s['words']]) for s in transcription['segments']]
             diagnostics = list(transcription.get('diagnostics', []))
+            regular, exclusive, speakers = bounded_speakers(diar, duration, diagnostics)
             with observe('audio', stage='alignment', device='cpu'):
                 aligned = align(segments, regular, exclusive, settings.merge_gap, settings.min_speaker_coverage, diagnostics)
                 details = result_diagnostics(transcription, segments, regular, duration, diagnostics)
@@ -134,7 +137,8 @@ def _process_recording(source, settings, progress, source_name, measurement, out
                 {'settings': settings.to_dict(), 'diarization_device': diar['device'],
                  'transcription_device': transcription['device'], 'compute_type': transcription['compute_type'],
                  'warnings': warnings, 'manual_edits': False,
-                 'processing_artifacts': archive.name if temporary_dir else str(archive), **details})
+                 'processing_artifacts': archive.name if temporary_dir else str(archive),
+                 'alignment_revision': ALIGNMENT_REVISION, **details})
             dialogue.metadata['versions'] = {}
             for name in ('pyannote.audio', 'torch', 'torchaudio', 'faster-whisper', 'ctranslate2', 'av'):
                 try:
@@ -143,7 +147,12 @@ def _process_recording(source, settings, progress, source_name, measurement, out
                     dialogue.metadata['versions'][name] = None
             return dialogue.to_dict()
 
-        dialogue = Dialogue.from_dict(stage('alignment', aligned_dialogue))
+        # Reuse the expensive inference checkpoints but rebuild stale alignment and export.
+        def current_alignment(value):
+            metadata = value.get('metadata')
+            return isinstance(metadata, dict) and metadata.get('alignment_revision') == ALIGNMENT_REVISION
+
+        dialogue = Dialogue.from_dict(stage('alignment', aligned_dialogue, validate=current_alignment))
         progress(95, 'Создание DOCX, TXT и JSON')
         with observe('audio', stage='export', device='cpu'):
             limit = MAX_SESSION_EXPORT if execution or temporary_dir else None

@@ -59,3 +59,13 @@ def test_shared_diagnostics_keep_unplaced_text_and_skip_reason():
     assert details['unaligned_asr'] == [{'text': 'Ага'}]
     assert details['transcription_skipped'] == 'digital_silence'
     assert 'Текст ASR сохранён' in details['warnings'][0]
+
+
+def test_word_coverage_does_not_hide_unrecognized_acoustic_tail():
+    from src.models import Word
+
+    turns = [Turn(1, 2, "b")]
+    segment = TranscriptSegment(0, 2, "Да", [Word(0, .5, "Да")])
+    assert uncovered_turns(turns, [segment], 2) == [{"start": 1, "end": 2, "speaker": "b"}]
+    segment.text = "Да хорошо"
+    assert not uncovered_turns(turns, [segment], 2)

@@ -117,3 +117,38 @@ def test_expired_deadline_does_not_start_cpu(tmp_path):
     with pytest.raises(TimeoutError):
         run_stage("transcription", "audio.wav", Settings(device="auto"), tmp_path, [], runner=expired)
     assert calls == ["cuda"]
+
+def test_resume_rebuilds_stale_alignment_without_repeating_models(tmp_path):
+    import src.pipeline as pipeline
+
+    class SavedStages:
+        reused = []
+        gpu_lock = None
+        run = None
+
+        def pcm(self, function):
+            return tmp_path / "prepared.wav", 2
+
+        def stage(self, name, function, *, validate):
+            old = {
+                "diarization": {"regular": [dict(start=0, end=2.1, speaker="a")],
+                                "exclusive": [], "device": "cpu"},
+                "transcription": {"segments": [dict(start=0, end=2, text="Проверка", words=[])],
+                                  "language": "ru", "device": "cpu", "compute_type": "int8"},
+                "alignment": {"metadata": {}},
+            }[name]
+            if validate(old):
+                self.reused.append(name)
+                return old
+            return function()
+
+        def export(self, function):
+            return function()
+
+    execution = SavedStages()
+    dialogue, paths = pipeline.process_recording(tmp_path / "source.wav", Settings(device="cpu"),
+                                                 output_dir=tmp_path / "out", execution=execution)
+    assert execution.reused == ["diarization", "transcription"]
+    assert dialogue.diarization[0].end == 2
+    assert dialogue.metadata["alignment_revision"] == pipeline.ALIGNMENT_REVISION
+    assert json.loads(paths["json"].read_bytes())["diarization"][0]["end"] == 2

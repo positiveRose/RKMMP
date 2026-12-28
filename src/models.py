@@ -2,12 +2,19 @@ from dataclasses import asdict, dataclass, field
 import math
 
 
+def invalid_word_order(previous, start, end):
+    return (start < previous.start or end < previous.end
+            or (start == previous.start and end == previous.end))
+
+
 def word_text_parts(segment):
     """Recover exact separators from ASR text; None means words are incomplete."""
     if not segment.words:
         return None
     text, position, parts = segment.text.strip(), 0, []
-    for word in segment.words:
+    for index, word in enumerate(segment.words):
+        if index and invalid_word_order(segment.words[index - 1], word.start, word.end):
+            return None
         token = word.text.strip()
         begin = position
         while position < len(text) and text[position].isspace():

@@ -93,3 +93,26 @@ def test_no_merge_across_another_acoustic_speaker():
     result = align([seg], turns, [])
     assert [s.text for s in result] == ['Да', 'ага']
     assert [s.speaker for s in result] == ['a', 'a']
+
+
+def test_segment_fallback_with_two_speakers_is_uncertain():
+    turns = [Turn(0, 2, "a"), Turn(2, 3, "b")]
+    result = align([TranscriptSegment(0, 3, "Хорошо.")], turns, turns)
+    assert result[0].speaker == "a"
+    assert result[0].uncertain
+    assert assign(result[0], turns, .5, segment_tracks=turns) == ("a", True)
+    assert assign(Word(0, 3, "Да"), turns, .5) == ("a", False)
+
+
+def test_acoustic_bounds_are_clipped_before_speaker_normalization():
+    from src.alignment import bounded_speakers
+
+    diagnostics = []
+    raw = {"regular": [dict(start=1, end=2.4, speaker="a"), dict(start=2, end=3, speaker="b")],
+           "exclusive": [dict(start=1, end=2.4, speaker="a")]}
+    regular, exclusive, speakers = bounded_speakers(raw, 2, diagnostics)
+    assert regular == exclusive == [Turn(1, 2, "SPEAKER_00")]
+    assert len(speakers) == 1
+    assert raw["regular"][0]["end"] == 2.4
+    assert [item["code"] for item in diagnostics] == [
+        "turn_time_clipped", "turn_time_invalid", "turn_time_clipped"]

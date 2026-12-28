@@ -214,11 +214,13 @@ def inspect_dialogue(dialogue, paths, raw):
     duration = saved.duration
     rows = []
     for segment in saved.segments:
+        segment_tracks = None if segment.words else saved.diarization + saved.exclusive_diarization
         items = [type('Interval', (), w)() for w in segment.words] if segment.words else [segment]
         rows.append({'start': segment.start, 'end': segment.end, 'speaker': segment.speaker,
                      'text': segment.text, 'uncertain': segment.uncertain,
                      'assignment_reproduced': all(assign(w, saved.exclusive_diarization or saved.diarization,
-                         dialogue.metadata['settings']['min_speaker_coverage']) == (segment.speaker, segment.uncertain) for w in items),
+                         dialogue.metadata['settings']['min_speaker_coverage'], segment_tracks=segment_tracks)
+                         == (segment.speaker, segment.uncertain) for w in items),
                      'within_duration': 0 <= segment.start < segment.end <= duration,
                      'words_within_segment': all(segment.start <= w['start'] < w['end'] <= segment.end for w in segment.words)})
     asr = raw['transcription']['segments']
