@@ -320,17 +320,20 @@ class BackendTimeout(RuntimeError):
 class LlamaServer:
     """Local llama.cpp native API. The evaluated token IDs are sent unchanged."""
 
-    def __init__(self, port=8080, context_limit=4096, timeout=90):
+    def __init__(self, port=8080, context_limit=4096, timeout=90, *, authorize=None):
         if not 1 <= port <= 65535 or context_limit <= 0 or timeout <= 0:
             raise ValueError("Некорректная конфигурация llama-server")
         self.base = f"http://127.0.0.1:{port}"
         self.context_limit = context_limit
         self.timeout = timeout
+        self.authorize = authorize
         self.opener = build_opener(ProxyHandler({}), NoRedirect())
 
     def request(self, route, payload=None):
         data = None if payload is None else json.dumps(payload, ensure_ascii=False).encode()
         request = Request(self.base + route, data=data, headers={"Content-Type": "application/json"})
+        if self.authorize is not None:
+            self.authorize()
         failure, usage = "internal", None
         try:
             with self.opener.open(request, timeout=self.timeout) as response:
@@ -355,7 +358,7 @@ class LlamaServer:
                 raise BackendTimeout("llama-server: таймаут") from None
             failure = "network"
             raise RuntimeError("llama-server: соединение недоступно") from None
-        except (ValueError, UnicodeError):
+        except (ValueError, UnicodeError, RecursionError):
             failure = "invalid_response"
             raise RuntimeError("llama-server: некорректный JSON") from None
         finally:
@@ -365,7 +368,8 @@ class LlamaServer:
     def render(self, system, user):
         props = self.request("/props")
         settings = props.get("default_generation_settings", {})
-        if settings.get("n_ctx") != self.context_limit or props.get("total_slots") != 1:
+        if (not isinstance(settings, dict) or settings.get("n_ctx") != self.context_limit
+                or props.get("total_slots") != 1):
             raise RuntimeError("Ожидался один слот llama-server с согласованным окном контекста")
         formatted = self.request("/apply-template", {
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],

@@ -2,6 +2,7 @@
 from pathlib import Path
 import os
 import sqlite3
+from threading import RLock
 
 import streamlit as st
 from config import project_path
@@ -23,9 +24,13 @@ def cached_e5(path, device, revision):
     return E5(path, device)
 
 
+MAX_QUESTION_LENGTH = 2000
+
+
 @st.cache_resource(max_entries=2)
-def cached_generator(port):
-    return AnswerGenerator(LlamaServer(port))
+def local_slot(port):
+    # Only the lock is shared. Authorization and workspace snapshots are request-specific.
+    return RLock()
 
 
 @st.cache_resource(max_entries=2)
@@ -71,6 +76,8 @@ def display_source(chunk, source_id=None):
 def search(store, query, method, top_k, search_scope, rebuild, e5_path, ask,
            provider_name, generator_port, consent, *, external=deepseek_generator, scoped=False, retrieved=None,
            expected_snapshot=None):
+    if not query.strip() or len(query) > MAX_QUESTION_LENGTH:
+        raise ValueError(f"Вопрос должен содержать от 1 до {MAX_QUESTION_LENGTH} символов.")
     access = store.access
     try:
         provider = None
@@ -101,17 +108,21 @@ def search(store, query, method, top_k, search_scope, rebuild, e5_path, ask,
                 store.verify(snapshot)
                 with observe("generation", backend=provider_name) as generation:
                     if provider_name == "deepseek":
-                        generator = external(access.principal().id,
-                                                       authorize=lambda: store.verify(snapshot))
+                        generator = external(access.principal().id, authorize=lambda: store.verify(snapshot))
+                        answer, context = cached_circuit("deepseek").run(
+                            lambda: generator.generate(query, hits),
+                            cached=lambda result: result[1].completion is None
+                            or bool(result[1].completion.get("cache_hit")))
                     elif provider_name == "local":
-                        generator = cached_generator(int(generator_port))
+                        port = int(generator_port)
+                        with local_slot(port):
+                            backend = LlamaServer(port, authorize=lambda: store.verify(snapshot))
+                            answer, context = AnswerGenerator(backend).generate(query, hits)
                     else:
                         raise ValueError("Неизвестный провайдер генерации")
-                    action = lambda: generator.generate(query,hits)
-                    answer, context = (cached_circuit("deepseek").run(
-                        action, cached=lambda result: result[1].completion is None or bool(result[1].completion.get("cache_hit")))
-                                       if provider_name=="deepseek" else action())
                     generation.answer(answer.status)
+            except Denied:
+                raise
             except (ImportError, ValueError, OSError, RuntimeError, sqlite3.Error) as error:
                 retrieval_fallback(provider_name)
                 if isinstance(error,CircuitOpen):

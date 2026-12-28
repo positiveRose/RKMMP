@@ -9,7 +9,7 @@ from src.observability import correlation, error_type, observe, start_metrics_se
 from src.rag.documents import MAX_FILE
 from src.rag.search import BM25, split_document
 from src.streamlit_auth import require_access
-from src.ui_search import display_source, search
+from src.ui_search import MAX_QUESTION_LENGTH, display_source, search
 from src.workspaces import CONFIG, RagWorkspace
 
 
@@ -104,7 +104,7 @@ def app():
             end = st.number_input("Конец, с", min_value=0.0, value=60.0)
             interval = (start, end)
     with st.form("search"):
-        query = st.text_input("Вопрос", max_chars=2000)
+        query = st.text_input("Вопрос", max_chars=MAX_QUESTION_LENGTH)
         method = st.selectbox("Метод поиска", ("BM25", "Dense", "Hybrid") if e5_path else ("BM25",))
         top_k = st.slider("Число результатов", 1, 10, 5)
         rebuild = st.checkbox("Переиндексировать E5 перед поиском", disabled=not e5_path)

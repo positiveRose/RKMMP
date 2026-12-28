@@ -20,7 +20,7 @@ from src.rag.deepseek import DeepSeek, DeepSeekBackend
 from src.rag.embeddings import REVISION
 from src.rag.external_budget import Ledger, Policy
 from src.ui_audio import downloads, edited_dialogue, player
-from src.ui_search import display_source, search
+from src.ui_search import MAX_QUESTION_LENGTH, display_source, search
 
 STATUS = {"queued": "В очереди", "running": "Обрабатывается", "retry_wait": "Ожидает повтора",
           "completed": "Готово", "failed": "Ошибка", "cancelled": "Отменено"}
@@ -702,7 +702,7 @@ class Site:
         # a cleared question or reuse consent from the previous form.
         form_id = self.state.get("search_form_id", 0)
         with st.form(f"search_{form_id}"):
-            query = st.text_input("Вопрос", max_chars=2000)
+            query = st.text_input("Вопрос", max_chars=MAX_QUESTION_LENGTH)
             method = st.selectbox("Метод поиска", methods,
                                   index=methods.index(self.prefs.method) if self.prefs.method in methods else 0)
             top = st.slider("Число результатов", 1, 10, self.prefs.k)

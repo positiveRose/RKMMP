@@ -207,3 +207,20 @@ def test_conflicting_claims_need_distinct_source_sets():
         parse_grounded(json.dumps(result), context)
     claims[1]["source_ids"] = ["S2"]
     assert parse_grounded(json.dumps(result), context).status == "conflicting"
+
+
+def test_local_decoder_rejects_excessive_json_depth():
+    from io import BytesIO
+
+    backend = LlamaServer()
+    backend.opener = SimpleNamespace(open=lambda *a, **kw: BytesIO(b"[" * 1200 + b"]" * 1200))
+    with pytest.raises(RuntimeError, match="некорректный JSON"):
+        backend.request("/props")
+
+
+def test_question_alone_can_exceed_context_budget():
+    backend = FixtureBackend("")
+    backend.context_limit = 2200
+    with pytest.raises(ValueError, match="превышают бюджет"):
+        AnswerGenerator(backend).generate("Я" * 2000, [hit("план.txt", "Релиз в пятницу")])
+    assert backend.calls == 0

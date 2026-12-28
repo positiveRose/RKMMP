@@ -285,3 +285,86 @@ def test_nvml_sampling_preserves_device_index_and_releases_library():
     api.nvmlInit_v2.return_value = 1
     assert sample(api) == []
     api.nvmlShutdown.assert_called_once_with()
+
+
+@pytest.mark.parametrize("body", [b'{"default_generation_settings":null}', b'[' * 1200 + b']' * 1200])
+def test_bad_local_response_does_not_hide_hits(local, monkeypatch, body):
+    from io import BytesIO
+    from src.ui_search import search
+
+    local.rag.put("Тест.txt", "Решение принято".encode())
+    monkeypatch.setattr("src.rag.answers.build_opener",
+                        lambda *args: type("Opener", (), {"open": lambda *a, **kw: BytesIO(body)})())
+    _, hits, answer, _, error = search(local.rag, "Решение", "BM25", 5, (None,) * 5, False, None,
+                                       True, "local", 8080, True)
+    assert hits and answer is None and error
+
+
+@pytest.mark.parametrize("revoke", ["/props", "/apply-template", "/tokenize"])
+def test_local_generation_checks_snapshot_before_each_request(local, monkeypatch, revoke):
+    from io import BytesIO
+    from src.ui_search import search
+
+    doc, _ = local.rag.put("Тест.txt", "Решение принято".encode())
+    calls = []
+
+    def request(self, req, timeout):
+        route = req.selector
+        calls.append(route)
+        if route == revoke:
+            local.rag.delete(doc.id, doc.version)
+        result = {"/props": {"total_slots": 1, "default_generation_settings": {"n_ctx": 4096}},
+                  "/apply-template": {"prompt": "текст<think></think>"},
+                  "/tokenize": {"tokens": [1, 2]}}
+        return BytesIO(json.dumps(result[route]).encode())
+
+    monkeypatch.setattr("src.rag.answers.build_opener", lambda *args: type("Opener", (), {"open": request})())
+    with pytest.raises(Denied):
+        search(local.rag, "Решение", "BM25", 5, (None,) * 5, False, None, True, "local", 8080, True)
+    assert calls[-1] == revoke
+
+
+def test_search_question_unicode_limit(local):
+    from src.ui_search import search
+
+    def lookup(query):
+        return search(local.rag, query, "BM25", 5, (None,) * 5, False, None, False, "local", 8080, True)
+
+    assert not lookup("Я" * 2000)[1]
+    with pytest.raises(ValueError):
+        lookup("Я" * 2001)
+
+
+@pytest.mark.parametrize("revoke", ["/apply-template", "/completion"])
+def test_local_generation_rejects_revoked_access_without_document_changes(local, monkeypatch, revoke):
+    from io import BytesIO
+    from src.ui_search import search
+
+    local.rag.put("Тест.txt", "Решение принято".encode())
+    revoked = False
+    calls = []
+    principal = local.rag.access.accounts.principal
+
+    def verify(identity):
+        if revoked:
+            raise Denied()
+        return principal(identity)
+
+    def request(self, req, timeout):
+        nonlocal revoked
+        calls.append(req.selector)
+        revoked = req.selector == revoke
+        responses = {
+            "/props": {"total_slots": 1, "default_generation_settings": {"n_ctx": 4096}},
+            "/apply-template": {"prompt": "текст<think></think>"},
+            "/tokenize": {"tokens": [1, 2]},
+            "/completion": {"truncated": False, "tokens_evaluated": 2, "tokens_predicted": 20,
+                            "stop_type": "eos", "content": '{"status":"answered","answer":"Да [S1].","source_ids":["S1"]}'},
+        }
+        return BytesIO(json.dumps(responses[req.selector]).encode())
+
+    monkeypatch.setattr(local.rag.access.accounts, "principal", verify)
+    monkeypatch.setattr("src.rag.answers.build_opener", lambda *args: type("Opener", (), {"open": request})())
+    with pytest.raises(Denied):
+        search(local.rag, "Решение", "BM25", 5, (None,) * 5, False, None, True, "local", 8080, True)
+    assert calls[-1] == revoke
