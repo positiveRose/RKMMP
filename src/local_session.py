@@ -1,0 +1,110 @@
+"""Single-owner ASGI boundary for the local Streamlit app."""
+from hmac import compare_digest
+import secrets
+from threading import Lock
+from time import monotonic
+
+from starlette.requests import Request
+from starlette.responses import HTMLResponse, RedirectResponse, Response
+
+HOST = "127.0.0.1:8510"
+ORIGIN = "http://" + HOST
+COOKIE = "rkmmp_local"
+LOGIN = """<!doctype html><html lang="ru"><meta charset="utf-8">
+<meta name="referrer" content="no-referrer"><title>РКММП</title>
+<body><main><h1>РКММП</h1><p id="status">Для входа нажмите Enter в окне запуска.</p></main>
+<script nonce="NONCE">
+const ticket = location.hash.slice(1);
+if (ticket) {
+  history.replaceState(null, "", "/");
+  document.getElementById("status").textContent = "Проверяем доступ…";
+  fetch("/_local/login", {method:"POST", body:ticket, credentials:"same-origin",
+     headers:{"Content-Type":"text/plain"}, redirect:"error"}).then(response => {
+    if (response.ok) location.replace("/");
+    else document.getElementById("status").textContent = "Ссылка устарела. Нажмите Enter в окне запуска.";
+  }).catch(() => document.getElementById("status").textContent = "Не удалось подключиться. Повторите вход.");
+}
+</script></body></html>"""
+
+
+class LocalSession:
+    def __init__(self, app):
+        self.app = app
+        self.lock = Lock()
+        self.ticket = ""
+        self.sessions = {}
+        self.deadline = 0
+
+    def issue(self):
+        with self.lock:
+            self.ticket = secrets.token_urlsafe(32)
+            self.deadline = monotonic() + 90
+            return ORIGIN + "/_local/start#" + self.ticket
+
+    def redeem(self, value):
+        with self.lock:
+            if not self.ticket or monotonic() >= self.deadline or not compare_digest(value, self.ticket.encode()):
+                return None
+            self.ticket = ""
+            now = monotonic()
+            self.sessions = {key: expires for key, expires in self.sessions.items() if expires > now}
+            session = secrets.token_urlsafe(32)
+            self.sessions[session] = now + 12 * 3600
+            return session
+
+    def valid(self, value):
+        return bool(value and self.sessions.get(value, 0) > monotonic())
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "lifespan":
+            return await self.app(scope, receive, send)
+        headers = scope["headers"]
+        host = [v for k, v in headers if k == b"host"]
+        origin = [v for k, v in headers if k == b"origin"]
+        same = origin == [ORIGIN.encode()]
+        allowed = (host == [HOST.encode()] and scope.get("client", ("",))[0] == "127.0.0.1"
+                   and (not origin or same)
+                   and not any(k == b"sec-fetch-site" and v in (b"cross-site", b"same-site")
+                               for k, v in headers))
+        if scope["type"] == "websocket":
+            import asyncio
+            token = Request(scope | {"type": "http"}).cookies.get(COOKIE)
+            if not (allowed and same and self.valid(token)):
+                return await send({"type": "websocket.close", "code": 1008})
+            try:
+                async with asyncio.timeout(self.sessions[token] - monotonic()):
+                    return await self.app(scope, receive, send)
+            except TimeoutError:
+                return await send({"type": "websocket.close", "code": 1008})
+
+        request = Request(scope, receive)
+        response = Response(status_code=403)
+        if allowed and request.url.path == "/_local/login" and request.method == "POST":
+            if (same and request.headers.get("content-length") == "43"
+                    and request.headers.get("content-type", "").split(";")[0] == "text/plain"):
+                value = await request.body()
+                if session := self.redeem(value):
+                    response = Response(status_code=204)
+                    response.set_cookie(COOKIE, session, httponly=True, samesite="strict")
+        elif allowed and self.valid(request.cookies.get(COOKIE)) and request.url.path != "/_local/start":
+            page = request.url.path.strip("/")
+            if request.method == "GET" and page in {"audio", "transcripts", "documents", "questions",
+                                                    "history", "monitoring", "settings"}:
+                response = RedirectResponse("/?page=" + page)
+            elif request.method in ("GET", "HEAD") or same:
+                async def no_cache(message):
+                    if message["type"] == "http.response.start":
+                        message["headers"] = [(k, v) for k, v in message["headers"] if k != b"cache-control"]
+                        message["headers"].extend([(b"cache-control", b"no-store"),
+                                                   (b"referrer-policy", b"no-referrer"),
+                                                   (b"x-frame-options", b"DENY")])
+                    await send(message)
+                return await self.app(scope, receive, no_cache)
+        elif allowed and request.method == "GET" and request.url.path in ("/", "/_local/start"):
+            nonce = secrets.token_urlsafe(18)
+            response = HTMLResponse(LOGIN.replace("NONCE", nonce), headers={
+                "Content-Security-Policy": f"default-src 'none'; script-src 'nonce-{nonce}'; "
+                                           "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'",
+                "Referrer-Policy": "no-referrer"})
+        response.headers["Cache-Control"] = "no-store"
+        await response(scope, receive, send)

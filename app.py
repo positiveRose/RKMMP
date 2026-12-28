@@ -1,5 +1,5 @@
 r"""Run: .venv\Scripts\python.exe -m streamlit run app.py"""
-from base64 import b64encode
+from src.ui_audio import edited_dialogue, downloads
 import uuid
 import os
 import sqlite3
@@ -8,9 +8,8 @@ from config import Settings
 from src.audio_processor import SUPPORTED
 from src.audio_jobs import JobRejected
 from src.document_export import timestamp
-from src.models import Dialogue
 from src.streamlit_auth import require_access
-from src.workspaces import AudioWorkspace, FORMATS
+from src.workspaces import AudioWorkspace
 from src.health import readiness
 from src.observability import correlation, error_type, observe, start_metrics_server
 
@@ -144,18 +143,9 @@ with results:
                 st.success('Сохранена новая версия.')
             if st.button('Сохранить исправления в новые DOCX / TXT / JSON'):
                 try:
-                    import copy
-                    updated = copy.deepcopy(data)
-                    for original, row in zip(updated['segments'], edited):
-                        speaker_changed = original['speaker'] != row['speaker']
-                        if speaker_changed or original['text'] != row['text']:
-                            # Old acoustic word attribution is no longer authoritative after edits.
-                            if speaker_changed or row['speaker'] is None:
-                                original['uncertain'] = row['speaker'] is None
-                            original.update(speaker=row['speaker'], text=row['text'], words=[])
-                    updated['metadata']['manual_edits'] = True
+                    updated = edited_dialogue(data, edited)
                     with observe("manual_export"):
-                        reference = workspace.save(current, Dialogue.from_dict(updated))
+                        reference = workspace.save(current, updated)
                     st.session_state['reference'] = reference
                     st.session_state['revision'] = uuid.uuid4().hex
                     st.session_state['manual_export_saved'] = True
@@ -166,16 +156,4 @@ with results:
             st.info('Речь не распознана.')
         with st.expander('Перекрытия речи'):
             st.json(data['overlaps'])
-        for ext, mime in FORMATS.items():
-            if st.button(f'Подготовить {ext.upper()}', key=f'prepare_{ext}'):
-                try:
-                    with observe("download"):
-                        payload = b64encode(workspace.read(current, ext)).decode("ascii")
-                    # Inline bytes go only to this authenticated WebSocket session. Streamlit's
-                    # shared media endpoint is not used for protected files.
-                    st.components.v1.html(
-                        f'<a download="transcript.{ext}" href="data:{mime};base64,{payload}">'
-                        f'Скачать {ext.upper()}</a>', height=38,
-                    )
-                except OSError:
-                    st.warning("Экспорт временно недоступен.")
+        downloads(workspace, current)

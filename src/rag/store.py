@@ -83,6 +83,16 @@ class Store:
                 existing = self._unpack(duplicate[0])
                 if replace_version is not None and existing.id != document.id:
                     raise ValueError("Эти байты уже принадлежат другому документу")
+                link = document.metadata.get("recording")
+                if link:
+                    prior_link = existing.metadata.get("recording")
+                    if prior_link and prior_link != link:
+                        raise ValueError("Несовместимый источник записи")
+                    if existing.blocks != document.blocks or existing.text != document.text:
+                        raise ValueError("Этот файл уже импортирован в другом формате")
+                    existing = replace(existing, metadata=document.metadata)
+                    db.execute("UPDATE docs SET payload=? WHERE id=?",
+                               (json.dumps(asdict(existing), ensure_ascii=False), existing.id))
                 return existing, "duplicate"
             prior = db.execute("SELECT file_hash,payload FROM docs WHERE id=?", (document.id,)).fetchone()
             if prior and replace_version is None and document.id == document.file_hash:

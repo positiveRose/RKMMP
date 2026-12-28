@@ -194,7 +194,7 @@ class PrivateAclError(PermissionError):
     """Fixed stage and numeric exit status, without PowerShell output."""
 
 
-def writable_private_folder(folder):
+def writable_private_folder(folder, *, verify_only=False):
     folder = private_path(folder)
     folder.mkdir(mode=0o700,parents=True,exist_ok=True)
     if os.name == "nt":
@@ -222,6 +222,7 @@ try {
     }
     $stage = 13
     if (Test-PrivateDirectory $old) { exit 0 }
+    if ($env:RKMMP_ACL_VERIFY_ONLY -eq "1") { exit 13 }
     $stage = 14
     $acl = [Security.AccessControl.DirectorySecurity]::new()
     $acl.SetAccessRuleProtection($true, $false)
@@ -243,7 +244,8 @@ try {
         try:
             result = subprocess.run(
                 [powershell(), "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
-                env=dict(child_environment("acl"), RKMMP_ACL_TARGET=str(folder)),
+                env=dict(child_environment("acl"), RKMMP_ACL_TARGET=str(folder),
+                         RKMMP_ACL_VERIFY_ONLY="1" if verify_only else "0"),
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
         except (OSError, KeyError, ValueError, subprocess.SubprocessError):
             raise PrivateAclError("Private directory ACL failed (launch)") from None
@@ -288,7 +290,7 @@ def monitor_services(monitoring, runtime, ports, name):
     if len(password.read_bytes().strip()) < 32:
         raise ValueError("Grafana bootstrap file is incomplete")
     provision=home/"provisioning"
-    for folder in ("datasources","dashboards"):
+    for folder in ("datasources","dashboards","plugins","alerting"):
         (provision/folder).mkdir(parents=True,exist_ok=True)
     source=(ROOT/"deploy/grafana/provisioning/datasources/rkmmp.yml").read_text()
     source=source.replace("http://prometheus:9090",f"http://127.0.0.1:{ports['prometheus']}")

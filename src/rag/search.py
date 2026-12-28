@@ -1,7 +1,7 @@
 """Deterministic chunking, BM25, exact cosine search and rank fusion."""
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import isfinite, log1p
 import json
 import re
@@ -116,6 +116,23 @@ class SearchFilter:
                 if not any(self.matches_block(block) for block in chunk.blocks):
                     continue
             yield index
+
+    def scoped_chunks(self, chunks):
+        """Keep original offsets, excluding unmatched speech from search and generation."""
+        if self.speaker is None and self.interval is None:
+            yield from chunks
+            return
+        for chunk in chunks:
+            for block in chunk.blocks:
+                if not self.matches_block(block):
+                    continue
+                start = max(chunk.start, block.start)
+                end = min(chunk.end, block.end)
+                if start >= end:
+                    continue
+                identity = digest(json.dumps([chunk.id, block.id, start, end]).encode())
+                yield replace(chunk, id=identity, start=start, end=end, blocks=(block,),
+                              text=chunk.text[start - chunk.start:end - chunk.start])
 
     def matches_block(self, block):
         if self.speaker is not None and block.speaker != self.speaker:

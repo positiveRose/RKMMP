@@ -71,7 +71,7 @@ def ask_messages(system, user):
 
 class DeepSeek:
     def __init__(self, ledger, model=MODEL, *, timeout=60, max_input=GEN_INPUT_BYTES,
-                 max_output=GEN_OUTPUT, role="generator", connect_timeout=None, deadline=None):
+                 max_output=GEN_OUTPUT, role="generator", connect_timeout=None, deadline=None, key_provider=None):
         if model != MODEL:
             raise DeepSeekError("model", "В этой конфигурации разрешена только deepseek-flash")
         if not isfinite(timeout) or timeout <= 0 or not 1 <= max_input <= JUDGE_INPUT_BYTES or not 1 <= max_output <= JUDGE_OUTPUT:
@@ -81,6 +81,7 @@ class DeepSeek:
             raise ValueError("Invalid provider deadline")
         self.connect_timeout = connect_timeout
         self.deadline = deadline
+        self.key_provider = key_provider
         self.model = model
         self.timeout = timeout
         self.max_input = max_input
@@ -92,8 +93,8 @@ class DeepSeek:
         self.opener = build_opener(ProxyHandler({}), NoRedirect())
 
     @staticmethod
-    def require_key():
-        key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    def require_key(value=None):
+        key = (os.environ.get("DEEPSEEK_API_KEY", "") if value is None else value).strip()
         if not key:
             raise DeepSeekError("missing_key", "Задайте DEEPSEEK_API_KEY в терминале запуска")
         if not key.isascii() or any(not 33 <= ord(char) <= 126 for char in key):
@@ -139,7 +140,13 @@ class DeepSeek:
         job = sha256(scope.encode() + b"\0" + original).hexdigest()
         prefix = scope.partition(":")[0]
         group = prefix if re.fullmatch(r"[a-f0-9]{64}|streamlit-grounded-v1", prefix) else ""
-        key = self.require_key()
+        if self.key_provider:
+            value = self.key_provider()
+            if not isinstance(value, str):
+                raise DeepSeekError("missing_key", "Ключ недоступен")
+            key = self.require_key(value)
+        else:
+            key = self.require_key()
         repair = False
         deadline = monotonic()+self.deadline if self.deadline is not None else None
         # A single temporary retry or one schema repair per invocation.

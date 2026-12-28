@@ -1,6 +1,7 @@
 """Owner-scoped web application storage. CLI and research entry points use their own paths."""
 from contextlib import contextmanager
 from heapq import nlargest
+from dataclasses import replace
 import os
 import json
 import sqlite3
@@ -49,11 +50,15 @@ class RagWorkspace:
         self.access.principal()
         return self.store.versions(document_id)
 
-    def put(self, name, raw, target=None, version=None):
+    def put(self, name, raw, target=None, version=None, *, recording=None):
         self.access.principal()
         if target is not None and (not version or (target, version) not in self.snapshot()):
             forbid()
-        return self.store.put(load_document(name, raw, target), replace_version=version)
+        document = load_document(name, raw, target)
+        if recording:
+            job, reference = recording
+            document = replace(document, metadata={**document.metadata, "recording": job, "transcript": reference})
+        return self.store.put(document, replace_version=version)
 
     def delete(self, target, version):
         self.access.principal()
@@ -67,13 +72,17 @@ class RagWorkspace:
         if self.snapshot() != snapshot:
             forbid()
 
-    def search(self, query, method, k, filters: SearchFilter, provider=None, rebuild=False):
+    def search(self, query, method, k, filters: SearchFilter, provider=None, rebuild=False, *, scoped=False):
         docs = self.documents()
         snapshot = self.store.snapshot(docs)
         with observe_retrieval(method.lower()) as retrieval:
             chunks = [chunk for doc in docs for chunk in split_document(doc, CONFIG)]
             indices = list(filters.indices(docs, chunks))
             selected = [chunks[i] for i in indices]
+            if scoped and (filters.speaker is not None or filters.interval is not None):
+                selected = list(filters.scoped_chunks(selected))
+                chunks = selected
+                indices = list(range(len(selected)))
             lexical = BM25(selected)
             if method == "BM25":
                 index = lexical

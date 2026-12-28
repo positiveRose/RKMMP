@@ -1,0 +1,256 @@
+from pathlib import Path
+import asyncio
+import json
+import os
+
+import pytest
+
+from src.access import Accounts, Denied
+from src.document_export import export_documents
+from src.local_profile import create_profile
+from src.local_session import COOKIE, HOST, ORIGIN, LocalSession
+from src.local_store import LocalStore, Preferences
+from src.models import AlignedSegment, Dialogue
+from src.rag.search import SearchFilter
+
+
+@pytest.fixture
+def local(tmp_path, monkeypatch):
+    from src.storage_space import DEFAULT_RESERVE, Requirement
+    monkeypatch.setattr("src.audio_jobs.temporary_storage", lambda: Requirement(tmp_path, DEFAULT_RESERVE))
+    return LocalStore(*create_profile(tmp_path))
+
+
+def test_profile_is_independent_and_reopens(local, tmp_path):
+    owner = local.access.principal()
+    assert owner.role == "USER"
+    local.save_preferences(Preferences(k=7))
+    local.rag.put("Тест.txt", "Текст".encode())
+    reopened = LocalStore(*create_profile(tmp_path))
+    assert reopened.access.principal() == owner
+    assert reopened.preferences().k == 7
+    assert len(reopened.rag.documents()) == 1
+    with pytest.raises(Denied):
+        LocalStore(local.root, "a" * 32)
+    with pytest.raises(Denied):
+        Accounts(tmp_path / "outside", initialize=True).principal(local.access.identity)
+
+
+def test_refuse_foreign_directory(tmp_path):
+    foreign = tmp_path / "RKMMP-Local"
+    foreign.mkdir()
+    with pytest.raises(Denied):
+        create_profile(tmp_path)
+    assert not list(foreign.iterdir())
+
+
+def test_profile_renewal(local, monkeypatch):
+    monkeypatch.setattr("src.local_store.time", lambda: local.access.identity.expires + 1)
+    owner = local.access.principal()
+    original = local.access.identity
+    local.renew()
+    assert local.access.identity.expires > original.expires
+    assert local.audio.access.principal() == local.rag.access.principal() == owner
+
+
+def test_single_use_and_expiry(monkeypatch):
+    now = [1000]
+    monkeypatch.setattr("src.local_session.monotonic", lambda: now[0])
+    gate = LocalSession(None)
+    ticket = gate.issue().split("#")[-1].encode()
+    assert gate.redeem(b"invalid") is None
+    token = gate.redeem(ticket)
+    assert gate.valid(token) and gate.redeem(ticket) is None
+    second = gate.issue().split("#")[-1].encode()
+    now[0] += 91
+    assert gate.redeem(second) is None
+    now[0] += 43200
+    assert not gate.valid(token)
+
+
+def test_asgi_denies_untrusted_clients():
+    seen = []
+
+    async def app(scope, receive, send):
+        seen.append(scope["path"])
+
+    gate = LocalSession(app)
+    token = gate.redeem(gate.issue().split("#")[-1].encode())
+
+    def request(kind, path, *, host=HOST, origin=ORIGIN, cookie=None):
+        headers = [(b"host", host.encode()), (b"origin", origin.encode())]
+        if cookie:
+            headers.append((b"cookie", f"{COOKIE}={cookie}".encode()))
+        scope = dict(type=kind, method="GET", path=path, headers=headers, client=("127.0.0.1", 1))
+        sent = []
+
+        async def send(value):
+            sent.append(value)
+
+        asyncio.run(gate(scope, None, send))
+        return sent
+
+    assert request("http", "/media/file.wav")[0]["status"] == 403
+    assert request("websocket", "/_stcore/stream")[0]["code"] == 1008
+    assert request("http", "/media/file.wav", cookie=token, host="localhost:8510")[0]["status"] == 403
+    assert request("websocket", "/_stcore/stream", cookie=token, origin="http://127.0.0.1:8080")[0]["code"] == 1008
+    assert seen == []
+    request("websocket", "/_stcore/stream", cookie=token)
+    assert seen == ["/_stcore/stream"]
+
+
+def test_local_ignores_environment_and_dotenv(tmp_path):
+    import subprocess
+    import sys
+    root = Path(__file__).resolve().parents[1]
+    code = ("import os,run_local;run_local.isolate();import config;"
+            "assert not config.settings_env and 'DEEPSEEK_API_KEY' not in os.environ "
+            "and 'HF_TOKEN' not in os.environ and 'RKMMP_AUTH_ROOT' not in os.environ "
+            "and os.environ['RKMMP_AUTH_MODE']=='local'")
+    env = dict(os.environ, DEEPSEEK_API_KEY="synthetic", HF_TOKEN="synthetic",
+               RKMMP_AUTH_ROOT="untrusted", RKMMP_AUTH_MODE="oidc")
+    subprocess.run([sys.executable, "-B", "-c", code], cwd=root, env=env, check=True)
+
+
+def test_draft_conflict_and_revisions(local):
+    dialogue = Dialogue("пример.wav", "ru", 2, "test", {"A": "A"}, [AlignedSegment(0, 1, "A", "Исходный")])
+    ref = export_documents(dialogue, local.access.directory() / "results")["json"].parent.name
+    rev = local.save_draft(ref, 0, {"0": {"text": "Исправлено"}})
+    with pytest.raises(ValueError):
+        local.save_draft(ref, 0, {})
+    saved = local.publish(ref, dialogue, rev)
+    assert local.audio.result(saved).source == dialogue.source
+    assert local.draft(ref) == (rev + 1, {})
+    local.save_draft(ref, rev + 1, {"0": {"text": "Ещё одна правка"}})
+    with pytest.raises(ValueError):
+        local.publish(ref, dialogue, rev)
+    assert local.draft(ref)[1]["0"]["text"] == "Ещё одна правка"
+
+
+def test_restricted_search_preserves_offsets(local):
+    dialogue = Dialogue("пример.wav", "ru", 6, "test", {"A": "А", "B": "Б"},
+                        [AlignedSegment(0, 2, "A", "Договор подписан"),
+                         AlignedSegment(3, 5, "B", "Договор отменён")])
+    doc, _ = local.rag.put("пример.json", json.dumps(dialogue.to_dict()).encode())
+    for filt in (SearchFilter(doc.id, speaker="A"), SearchFilter(interval=(0, 2))):
+        _, hits = local.rag.search("договор", "BM25", 5, filt, scoped=True)
+        assert len(hits) == 1
+        chunk = hits[0].chunk
+        assert chunk.text == doc.text[chunk.start:chunk.end] == "Договор подписан"
+        assert chunk.blocks[0].speaker == "A" and chunk.blocks[0].start_seconds == 0
+
+
+def test_key_callback_cannot_fall_back_to_environment(monkeypatch):
+    from src.rag.deepseek import DeepSeek, DeepSeekError
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "synthetic")
+    client = DeepSeek(None, key_provider=lambda: None)
+    with pytest.raises(DeepSeekError) as err:
+        client.complete(("system", "question"), 10, str, "scope")
+    assert err.value.code == "missing_key"
+
+
+def test_history_is_private_and_invalidated_with_source(local, tmp_path):
+    doc, _ = local.rag.put("Тест.txt", "Соглашение подписано".encode())
+    snapshot, hits = local.rag.search("соглашение", "BM25", 5, SearchFilter())
+    assert local.history.record("Соглашение?", "BM25", snapshot, hits, None)
+    assert not local.history.record("Authorization: synthetic", "BM25", snapshot, hits, None)
+    assert LocalStore(*create_profile(tmp_path)).history.entries()[0] == 1
+    assert LocalStore(*create_profile(tmp_path / "other")).history.entries()[0] == 0
+    key, _, question, _, _, sources = local.history.entries()[1][0]
+    assert question == "Соглашение?" and sources[0]["version"] == doc.version
+    assert "подписано" not in json.dumps(sources, ensure_ascii=False)
+    assert local.history.delete(key)
+    assert local.history.entries()[0] == 0
+    local.history.record(question, "BM25", snapshot, hits, None)
+    new, _ = local.rag.put("Другое.txt", "Соглашение отменено".encode(), doc.id, doc.version)
+    assert local.history.entries()[0] == 0
+    with pytest.raises(ValueError):
+        local.history.record(question, "BM25", snapshot, hits, None)
+    snapshot, hits = local.rag.search("соглашение", "BM25", 5, SearchFilter())
+    assert local.history.record(question, "BM25", snapshot, hits, None)
+    assert local.rag.delete(new.id, new.version)
+    assert local.history.entries()[0] == 0
+
+
+def test_storage_and_history_clear(local):
+    from src.local_diagnostics import storage
+    local.rag.put("Тест.txt", "Переговоры".encode())
+    snapshot, hits = local.rag.search("переговоры", "BM25", 5, SearchFilter())
+    local.history.record("Переговоры", "BM25", snapshot, hits, None)
+    local.history.clear()
+    assert local.history.entries()[0] == 0
+    size, volumes = storage(local)
+    assert size["Документы и версии"] > 0 and size["Векторные индексы"] == 0
+    assert volumes and all(free > 0 for _, free in volumes)
+
+
+def test_history_drops_answer_if_uncited_source_changes(local):
+    from src.rag.answers import Answer
+
+    first, _ = local.rag.put("первый.txt", "Решение принято".encode())
+    second, _ = local.rag.put("второй.txt", "Решение изменено".encode())
+    snapshot, hits = local.rag.search("решение", "BM25", 5, SearchFilter())
+    cited = next(hit.chunk for hit in hits if hit.chunk.document_id == first.id)
+    answer = Answer("answered", "Решение принято [S1]", (cited,))
+    assert local.history.record("Решение?", "BM25", snapshot, hits, answer)
+    assert local.history.entries()[1][0][3] == answer.text
+    local.rag.delete(second.id, second.version)
+    assert local.history.entries()[0] == 0
+
+
+def test_stale_question_cannot_trigger_generation(local):
+    from src.ui_search import search
+
+    doc, _ = local.rag.put("первый.txt", "Запись теста".encode())
+    snapshot = local.rag.snapshot()
+    local.rag.put("второй.txt", "Запись теста два".encode(), doc.id, doc.version)
+
+    def external(*args, **kwargs):
+        pytest.fail("A stale search must not reach a provider")
+
+    with pytest.raises(Denied):
+        search(local.rag, "Запись", "BM25", 5, (None, None, None, None, None), False, None,
+               True, "deepseek", 8080, True, external=external, expected_snapshot=snapshot)
+
+
+def test_diagnostics_stays_separate_from_private_configuration(local, monkeypatch):
+    from src.local_diagnostics import packages, storage
+    from src.child_environment import child_environment
+
+    monkeypatch.setenv("RKMMP_AUTH_MODE", "local")
+    monkeypatch.setenv("RKMMP_CHILD_ROLE", "local")
+    assert packages()["streamlit"]
+    size, _ = storage(local)
+    assert not size["Исходные записи"]
+    for component in ("worker", "diarization", "transcription", "inference", "ffmpeg", "grafana"):
+        env = child_environment(component)
+        assert not any(name in env for name in ("DEEPSEEK_API_KEY", "RKMMP_DEEPSEEK_LEDGER"))
+
+
+def test_local_direct_reload_requires_cookie():
+    gate = LocalSession(None)
+
+    def call(path, cookie="", body=b"", origin=ORIGIN):
+        messages = []
+        scope = {"type": "http", "method": "POST" if body else "GET", "path": path,
+                 "client": ("127.0.0.1", 55000), "headers": [
+                     (b"host", HOST.encode()), (b"origin", origin.encode()),
+                     (b"cookie", cookie.encode()), (b"content-length", str(len(body)).encode()),
+                     (b"content-type", b"text/plain")]}
+
+        async def receive():
+            return {"type": "http.request", "body": body}
+
+        async def send(message):
+            messages.append(message)
+
+        asyncio.run(gate(scope, receive, send))
+        return messages[0]["status"], dict(messages[0]["headers"])
+
+    assert call("/transcripts")[0] == 403
+    ticket = gate.issue().split("#")[-1].encode()
+    status, headers = call("/_local/login", body=ticket)
+    assert status == 204 and b"HttpOnly" in headers[b"set-cookie"]
+    cookie = headers[b"set-cookie"].decode().split(";")[0]
+    assert call("/transcripts", cookie)[1][b"location"] == b"/?page=transcripts"
+    assert call("/transcripts", cookie, origin="http://127.0.0.1:8080")[0] == 403

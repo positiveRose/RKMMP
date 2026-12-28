@@ -1,0 +1,174 @@
+"""Local-only profile, persistent drafts and links to owner-checked audio."""
+from dataclasses import asdict, dataclass
+from contextlib import closing, contextmanager
+from threading import RLock
+import json
+import sqlite3
+from time import time
+
+from src.access import Access, Accounts, Denied, ID, Identity, private_path, private_sqlite
+from src.audio_checkpoint import checksum, write_atomic
+from src.local_history import History
+from src.workspaces import AudioWorkspace, RagWorkspace
+
+ISSUER = "https://local.rkmmp.invalid"
+MODELS = ("tiny", "base", "small", "medium", "large-v3", "turbo")
+METHODS = ("BM25", "Dense", "Hybrid")
+PROVIDERS = ("Поиск без генерации", "Локальная модель", "DeepSeek")
+
+
+@dataclass(frozen=True)
+class Preferences:
+    model: str = "small"
+    device: str = "auto"
+    method: str = "BM25"
+    k: int = 5
+    provider: str = PROVIDERS[0]
+    port: int = 8080
+    history: bool = False
+
+    def __post_init__(self):
+        if (type(self.history) is not bool or self.model not in MODELS or self.device not in ("auto", "cpu", "cuda")
+                or self.method not in METHODS or self.provider not in PROVIDERS
+                or type(self.k) is not int or not 1 <= self.k <= 10
+                or type(self.port) is not int or not 1 <= self.port <= 65535):
+            raise ValueError("Недопустимые настройки")
+
+
+class LocalStore:
+    def __init__(self, root, subject):
+        self.root = root
+        accounts = Accounts(root / "accounts", initialize=True)
+        with accounts.connection(write=True) as db:
+            users = db.execute("SELECT issuer,subject,role,active FROM users").fetchall()
+            if not users:
+                accounts._insert(db, ISSUER, subject, "USER")
+            elif users != [(ISSUER, subject, "USER", 1)]:
+                raise Denied("configuration")
+        self.subject = subject
+        self.lock = RLock()
+        self.access = Access(accounts, Identity(ISSUER, subject, time(), time() + 86400))
+        self.audio = AudioWorkspace(self.access)
+        self.audio.queue.initialize()
+        self.rag = RagWorkspace(self.access)
+        self.history = History(self.rag)
+        self.settings = private_path(root / "preferences.json")
+        self.drafts = private_sqlite(root / "drafts.sqlite")
+        with self._draft_db() as db:
+            db.execute("CREATE TABLE IF NOT EXISTS drafts (ref TEXT PRIMARY KEY, rev INTEGER, data TEXT)")
+
+    def renew(self):
+        with self.lock:
+            if self.access.identity.expires - time() < 3600:
+                identity = Identity(ISSUER, self.subject, time(), time() + 86400)
+                self.access = Access(self.access.accounts, identity)
+                self.audio.access = self.rag.access = self.access
+            self.access.principal()
+
+    @contextmanager
+    def _draft_db(self):
+        self.access.principal()
+        with closing(sqlite3.connect(private_sqlite(self.drafts))) as db, db:
+            yield db
+
+    def preferences(self):
+        self.access.principal()
+        if not self.settings.exists():
+            return Preferences()
+        return Preferences(**json.loads(private_path(self.settings).read_text("utf8")))
+
+    def save_preferences(self, prefs):
+        self.access.principal()
+        with self.lock:
+            write_atomic(private_path(self.settings), json.dumps(asdict(prefs)).encode())
+
+    def draft(self, ref):
+        with self._draft_db() as db:
+            row = db.execute("SELECT rev,data FROM drafts WHERE ref=?", (ref,)).fetchone()
+        return (row[0], json.loads(row[1])) if row else (0, {})
+
+    def save_draft(self, ref, rev, changes):
+        with self._draft_db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT rev FROM drafts WHERE ref=?", (ref,)).fetchone()
+            if (row[0] if row else 0) != rev:
+                raise ValueError("Черновик изменён в другой вкладке")
+            db.execute("INSERT OR REPLACE INTO drafts VALUES (?,?,?)", (ref, rev + 1, json.dumps(changes)))
+        return rev + 1
+
+    def job(self, reference, dialogue):
+        key = reference if ID.fullmatch(reference) else dialogue.metadata.get("local_recording")
+        if not key:
+            return None
+        job = self.audio.queue.get(self.access.identity, key)
+        if job.status != "completed" or job.source_name != dialogue.source:
+            raise Denied()
+        return job
+
+    def recording(self, ref, dialogue):
+        job = self.job(ref, dialogue)
+        if job is None:
+            return None
+        source = self.audio.queue.input_file(job)
+        if not source.is_file():
+            return None
+        if source.stat().st_size > self.audio.queue.limits.upload_mib * 1024**2 or checksum(source) != job.digest:
+            raise ValueError("Запись повреждена")
+        if source.suffix == ".mkv":
+            # Browsers may not decode Matroska. Use the verified PCM checkpoint.
+            with self.access.accounts.connection() as db:
+                rows = db.execute("SELECT generation,digest FROM audio_checkpoints WHERE job=? AND stage='prepare'",
+                                  (job.id,)).fetchall()
+            if not rows:
+                return None
+            generation, expected = rows[0]
+            folder = self.audio.queue.attempt_root(job, generation)
+            meta = private_path(folder / "prepare.json")
+            pcm = private_path(folder / "prepared.wav")
+            if checksum(meta) != expected or checksum(pcm) != json.loads(meta.read_bytes())["value"]["digest"]:
+                raise ValueError("Запись повреждена")
+            return pcm
+        return source
+
+    def publish(self, ref, dialogue, rev):
+        job = self.job(ref, self.audio.result(ref))
+        if job:
+            dialogue.metadata["local_recording"] = job.id
+        self.audio.queue.check_storage()
+        with self._draft_db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT rev FROM drafts WHERE ref=?", (ref,)).fetchone() != (rev,):
+                raise ValueError("Черновик изменён в другой вкладке")
+            saved = self.audio.save(ref, dialogue)
+            # A cleared draft keeps its revision so stale clients cannot reuse it.
+            db.execute("UPDATE drafts SET rev=rev+1,data='{}' WHERE ref=?", (ref,))
+            return saved
+
+    def index(self, ref):
+        from src.rag.documents import MAX_FILE, digest
+        raw = self.audio.read(ref, "json")
+        if len(raw) > MAX_FILE:
+            raise ValueError("Для индексации нужен JSON до 8 МиБ")
+        job = self.job(ref, self.audio.result(ref))
+        if job is None:
+            raise ValueError("Нет исходной записи")
+        self.audio.queue.check_storage(len(raw))
+        docs = self.rag.documents()
+        target = next((d for d in docs if d.metadata.get("recording") == job.id), None)
+        duplicate = next((d for d in docs if d.file_hash == digest(raw)), None)
+        if duplicate and not target:
+            target = duplicate
+        return self.rag.put("transcript.json", raw, target.id if target else None,
+                            target.version if target else None, recording=(job.id, ref))
+
+    def source(self, doc):
+        ref = doc.metadata.get("transcript")
+        if not ref:
+            return None
+        from src.rag.documents import digest
+        if digest(self.audio.read(ref, "json")) != doc.version:
+            raise Denied()
+        job = self.job(ref, self.audio.result(ref))
+        if not job or job.id != doc.metadata.get("recording"):
+            raise Denied()
+        return ref
