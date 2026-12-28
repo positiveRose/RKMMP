@@ -2,6 +2,8 @@
 from collections import Counter
 import importlib.metadata
 import json
+import os
+import time
 from pathlib import Path
 import shutil
 import subprocess
@@ -29,8 +31,15 @@ def probe():
     """Probe the isolated runtime only when requested, without loading model weights."""
     code = """import json,torch
 available = torch.cuda.is_available()
-print(json.dumps(dict(gpu=available, cuda=torch.version.cuda,
-                      device=torch.cuda.get_device_name(0) if available else None)))"""
+info = dict(gpu=available, cuda=torch.version.cuda,
+            device=torch.cuda.get_device_name(0) if available else None)
+if available:
+    try:
+        free, total = torch.cuda.mem_get_info()
+        info["vram"] = [total-free, total]
+    except RuntimeError:
+        pass
+print(json.dumps(info))"""
     result = {"gpu": False, "cuda": None, "device": None, "ct2": None}
     try:
         process = subprocess.run([sys.executable, "-I", "-B", "-c", code], env=child_environment("inference"),
@@ -54,6 +63,51 @@ print(json.dumps(dict(gpu=available, cuda=torch.version.cuda,
         result["ffmpeg"] = process.stdout.startswith(b"ffmpeg version")
     except (OSError, RuntimeError, subprocess.SubprocessError):
         result["ffmpeg"] = False
+    return result
+
+
+def resources():
+    """Sample host-wide utilization on request, without loading ML models."""
+    result = {}
+    if os.name != "nt":
+        return result
+
+    import ctypes
+    from ctypes import wintypes
+
+    class Memory(ctypes.Structure):
+        _fields_ = [("length", wintypes.DWORD), ("load", wintypes.DWORD),
+                    ("total", ctypes.c_uint64), ("available", ctypes.c_uint64),
+                    ("other", ctypes.c_uint64 * 5)]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    memory = Memory()
+    memory.length = ctypes.sizeof(memory)
+    if kernel.GlobalMemoryStatusEx(ctypes.byref(memory)) and memory.total:
+        result["ram"] = (memory.total - memory.available, memory.total)
+
+    def cpu():
+        idle, system, user = (ctypes.c_uint64() for _ in range(3))
+        if not kernel.GetSystemTimes(ctypes.byref(idle), ctypes.byref(system), ctypes.byref(user)):
+            return None
+        return idle.value, system.value + user.value
+
+    first = cpu()
+    time.sleep(.15)
+    second = cpu()
+    if first and second and second[1] > first[1]:
+        busy = 1 - (second[0] - first[0]) / (second[1] - first[1])
+        if 0 <= busy <= 1:
+            result["cpu"] = round(busy * 100, 1)
+    try:
+        proc = subprocess.run([sys.executable, "-I", "-B", str(Path(__file__).with_name("local_nvml.py"))],
+                              env=child_environment("diagnostics"), timeout=5, capture_output=True,
+                              check=True, creationflags=subprocess.CREATE_NO_WINDOW)
+        cards = json.loads(proc.stdout)
+        if cards:
+            result["gpu"] = cards
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
     return result
 
 

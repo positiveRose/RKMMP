@@ -263,3 +263,25 @@ def test_local_direct_reload_requires_cookie():
     assert call(path, cookie, origin="http://127.0.0.1:8080")[0] == 403
     assert call("/transcripts", cookie)[1][b"location"] == b"/?page=transcripts"
     assert call("/transcripts", cookie, origin="http://127.0.0.1:8080")[0] == 403
+
+
+def test_nvml_sampling_preserves_device_index_and_releases_library():
+    from unittest.mock import Mock
+    from src.local_nvml import sample
+
+    api = Mock()
+    api.nvmlInit_v2.return_value = api.nvmlDeviceGetCount_v2.return_value = 0
+    api.nvmlDeviceGetCount_v2.side_effect = lambda value: setattr(value._obj, "value", 2) or 0
+    api.nvmlDeviceGetHandleByIndex_v2.side_effect = [1, 0]
+    api.nvmlDeviceGetUtilizationRates.side_effect = lambda _, value: setattr(value._obj, "gpu", 35) or 0
+
+    def memory(_, value):
+        value._obj.used, value._obj.total = 1024**2, 4 * 1024**2
+        return 0
+
+    api.nvmlDeviceGetMemoryInfo.side_effect = memory
+    assert sample(api) == [(1, 35, 1, 4)]
+    api.nvmlShutdown.assert_called_once_with()
+    api.nvmlInit_v2.return_value = 1
+    assert sample(api) == []
+    api.nvmlShutdown.assert_called_once_with()

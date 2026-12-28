@@ -13,7 +13,7 @@ from src.audio_processor import SUPPORTED, ffmpeg_path
 from src.document_export import timestamp
 from src.health import queue_metrics, readiness
 from src.local_store import METHODS, MODELS, PROVIDERS, Preferences
-from src.local_diagnostics import packages, probe, storage
+from src.local_diagnostics import packages, probe, resources, storage
 from src.observability import correlation, error_type, observe
 from src.rag.answers import AnswerGenerator
 from src.rag.deepseek import DeepSeek, DeepSeekBackend
@@ -283,7 +283,9 @@ class Site:
         st.title("Мониторинг")
         st.write("Сайт работает. Обработчик " + ("готов." if self.worker_ready() else "недоступен."))
         for name in ("prometheus", "grafana"):
-            st.write(name.title() + " · " + ("доступен" if self.services.ready(name) else "недоступен"))
+            status = "выключен" if self.services.monitoring is None else (
+                "доступен" if self.services.ready(name) else "недоступен")
+            st.write(name.title() + " · " + status)
         if self.services.monitoring is None:
             st.caption("Чтобы запустить проверенные Prometheus и Grafana, укажите --monitoring-root при запуске.")
         with st.expander("Показатели очереди", expanded=True):
@@ -295,7 +297,21 @@ class Site:
         with st.expander("Метрики приложения"):
             from src.observability import _registry
             st.code(metrics + _registry.render(), language=None, wrap_lines=True)
-        st.button("Обновить показатели")
+        if st.button("Обновить показатели"):
+            self.state.resource_sample = resources()
+        if "resource_sample" not in self.state:
+            self.state.resource_sample = resources()
+        sample = self.state.resource_sample
+        st.caption("Использование ресурсов компьютера · обновляется по кнопке")
+        if "cpu" in sample:
+            st.text(f"CPU · {sample['cpu']:.1f} %")
+        if "ram" in sample:
+            used, total = sample["ram"]
+            st.text(f"RAM · {used / 1024**3:.1f} из {total / 1024**3:.1f} ГиБ")
+        for i, load, used, total in sample.get("gpu", []):
+            st.text(f"GPU {i} · {load} % · VRAM {used} из {total} МиБ")
+        if not sample.get("gpu"):
+            st.caption("Данные о загрузке видеокарты недоступны.")
         st.subheader("Система и модели")
         st.write(f"CPU · логических процессоров {os.cpu_count() or 'неизвестно'}")
         if st.button("Проверить GPU и FFmpeg"):
@@ -304,6 +320,9 @@ class Site:
         if result := getattr(self.services, "probe", None):
             gpu = result["device"] if result["gpu"] else "недоступен" if result["gpu"] is False else "ошибка проверки"
             st.text(f"GPU · {gpu}   CUDA · {result['cuda'] or 'нет'}")
+            if result.get("vram") and not sample.get("gpu"):
+                used, total = result["vram"]
+                st.text(f"VRAM при проверке CUDA · {used / 1024**2:.0f} из {total / 1024**2:.0f} МиБ")
             if result["ct2"] is not None:
                 st.text("CTranslate2 · CUDA " + ("доступна" if result["ct2"] else "недоступна"))
             st.text("FFmpeg · " + ("проверен" if result["ffmpeg"] else "недоступен"))
@@ -339,20 +358,30 @@ class Site:
         st.title("Настройки")
         st.caption("Сохраняются только параметры обработки и поиска. Веса моделей нужны отдельно.")
         with st.form("preferences"):
-            model = st.selectbox("Модель Whisper", MODELS, index=MODELS.index(self.prefs.model))
+            st.subheader("Аудио и модели")
+            model = st.selectbox("Модель Whisper", MODELS, index=MODELS.index(self.prefs.model),
+                                 help="Для обработки нужны локальные веса выбранной модели.")
             device = st.selectbox("Устройство", DEVICE.keys(), index=list(DEVICE).index(self.prefs.device),
                                   format_func=DEVICE.get)
-            method = st.selectbox("Метод поиска", METHODS, index=METHODS.index(self.prefs.method))
+            st.subheader("Поиск")
+            method = st.selectbox("Метод поиска", METHODS, index=METHODS.index(self.prefs.method),
+                                  help="BM25 ищет слова. Dense сравнивает смысл. Hybrid объединяет выдачи.")
             k = st.slider("Число результатов", 1, 10, self.prefs.k)
-            generator = st.selectbox("Генерация", PROVIDERS, index=PROVIDERS.index(self.prefs.provider))
+            st.subheader("Генерация")
+            generator = st.selectbox("Генерация", PROVIDERS, index=PROVIDERS.index(self.prefs.provider),
+                                     help="Локальная модель требует отдельный сервер. DeepSeek требует согласия.")
             port = st.number_input("Порт локальной модели", 1, 65535, self.prefs.port)
-            history = st.checkbox("Сохранять историю вопросов и ответов", self.prefs.history)
+            st.subheader("История и конфиденциальность")
+            history = st.checkbox("Сохранять историю вопросов и ответов", self.prefs.history,
+                                  help="Отключение останавливает новые записи. Очистка доступна в истории.")
             save = st.form_submit_button("Сохранить настройки", type="primary")
             reset = st.form_submit_button("Вернуть значения по умолчанию")
         if save or reset:
             self.store.save_preferences(Preferences() if reset else Preferences(model, device, method, k, generator, port, history))
             self.state.notice = "Настройки сохранены."
             st.rerun()
+        st.subheader("Хранилище и мониторинг")
+        st.caption("Объём материалов и состояние сервисов доступны в разделе «Мониторинг».")
         st.write("E5 · " + ("веса и зависимости найдены" if self.e5 else "нужны веса и зависимости"))
         st.write("DeepSeek · " + ("файлы настроены" if self.external else "не настроен"))
         st.caption("Передача материалов в DeepSeek требует отдельного подтверждения при каждом запросе.")

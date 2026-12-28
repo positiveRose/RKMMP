@@ -267,6 +267,10 @@ def monitor_services(monitoring, runtime, ports, name):
         config = home / "prometheus.yml"
         shutil.copyfile(ROOT/"deploy/prometheus/alerts.yml", home/"alerts.yml")
         targets = {key: ports[key+"_metrics"] for key in ("audio","rag")}
+        # Local serves audio and RAG metrics from one registry. Scraping the
+        # same endpoint under two job names doubles sums in the dashboards.
+        if targets["audio"] == targets["rag"]:
+            del targets["rag"]
         targets["worker"]=ports["worker"]
         lines = ["global:","  scrape_interval: 15s","  evaluation_interval: 15s",
                  'rule_files: ["alerts.yml"]', 'storage:', '  tsdb:', '    retention:',

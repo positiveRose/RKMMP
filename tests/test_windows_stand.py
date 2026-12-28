@@ -142,6 +142,20 @@ def test_grafana_prepares_external_data_paths_before_first_start(tmp_path, monke
         tmp_path / "distribution", legacy, stand.PORTS, "grafana")[2]
 
 
+@pytest.mark.parametrize("shared", [False, True])
+def test_prometheus_scrapes_each_site_endpoint_once(tmp_path, monkeypatch, shared):
+    ports = dict(stand.PORTS)
+    if shared:
+        ports["rag_metrics"] = ports["audio_metrics"]
+    monkeypatch.setattr(monitoring, "installed", lambda *_: {"prometheus": "prometheus", "promtool": "promtool"})
+    monkeypatch.setattr(monitoring.subprocess, "run", lambda *a, **kw: None)
+    _, _, _, _, home = monitoring.monitor_services(tmp_path, tmp_path, ports, "prometheus")
+    config = (home / "prometheus.yml").read_text()
+    assert config.count(f'127.0.0.1:{ports["audio_metrics"]}') == 1
+    assert ("job_name: rkmmp_rag" in config) is not shared
+    assert "job_name: rkmmp_worker" in config
+
+
 def test_shutdown_marker_prevents_a_launch(tmp_path, monkeypatch):
     from contextlib import ExitStack
 
