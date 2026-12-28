@@ -7,7 +7,8 @@ from time import monotonic
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
-HOST = "127.0.0.1:8510"
+DEFAULT_PORT = 8510
+HOST = f"127.0.0.1:{DEFAULT_PORT}"
 ORIGIN = "http://" + HOST
 COOKIE = "rkmmp_local"
 LOGIN = """<!doctype html><html lang="ru"><meta charset="utf-8">
@@ -28,7 +29,11 @@ if (ticket) {
 
 
 class LocalSession:
-    def __init__(self, app):
+    def __init__(self, app, *, port=DEFAULT_PORT):
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise ValueError("Invalid local port")
+        self.host = f"127.0.0.1:{port}"
+        self.origin = "http://" + self.host
         self.app = app
         self.lock = Lock()
         self.ticket = ""
@@ -39,7 +44,7 @@ class LocalSession:
         with self.lock:
             self.ticket = secrets.token_urlsafe(32)
             self.deadline = monotonic() + 90
-            return ORIGIN + "/_local/start#" + self.ticket
+            return self.origin + "/_local/start#" + self.ticket
 
     def redeem(self, value):
         with self.lock:
@@ -61,8 +66,8 @@ class LocalSession:
         headers = scope["headers"]
         host = [v for k, v in headers if k == b"host"]
         origin = [v for k, v in headers if k == b"origin"]
-        same = origin == [ORIGIN.encode()]
-        allowed = (host == [HOST.encode()] and scope.get("client", ("",))[0] == "127.0.0.1"
+        same = origin == [self.origin.encode()]
+        allowed = (host == [self.host.encode()] and scope.get("client", ("",))[0] == "127.0.0.1"
                    and (not origin or same)
                    and not any(k == b"sec-fetch-site" and v in (b"cross-site", b"same-site")
                                for k, v in headers))

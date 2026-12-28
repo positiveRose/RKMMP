@@ -728,6 +728,26 @@ def test_authorization_checked_before_retry(tmp_path, monkeypatch, retry):
     assert ledger.status()["budget"]["remaining_attempts"] == 1
 
 
+def test_access_revoked_after_reservation_closes_attempt_without_charge(tmp_path):
+    from src.access import Denied
+
+    client, ledger, observed = transport(tmp_path, [envelope(reply())], attempts=2)
+
+    def authorize():
+        if ledger.pending():
+            raise Denied("disabled")
+
+    with pytest.raises(Denied):
+        client.complete(("system", "question"), 64, json.loads, "test", authorize=authorize)
+    assert not observed
+    status = ledger.status()
+    assert not status["pending"]
+    assert status["budget"]["accounted_nanounits"] == 0
+    assert status["budget"]["remaining_attempts"] == 1
+    assert status["summary"][0]["state"] == "error"
+    assert status["summary"][0]["attempts"] == 1
+
+
 def test_aggregate_selects_factual_variant(tmp_path):
     import rag_study.deepseek_experiment as experiment
 

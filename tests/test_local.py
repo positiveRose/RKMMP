@@ -68,16 +68,18 @@ def test_single_use_and_expiry(monkeypatch):
     assert not gate.valid(token)
 
 
-def test_asgi_denies_untrusted_clients():
+@pytest.mark.parametrize("port", [8510, 18510])
+def test_asgi_denies_untrusted_clients(port):
     seen = []
 
     async def app(scope, receive, send):
         seen.append(scope["path"])
 
-    gate = LocalSession(app)
+    gate = LocalSession(app, port=port)
+    assert gate.issue().startswith(f"http://127.0.0.1:{port}/_local/start#")
     token = gate.redeem(gate.issue().split("#")[-1].encode())
 
-    def request(kind, path, *, host=HOST, origin=ORIGIN, cookie=None):
+    def request(kind, path, *, host=gate.host, origin=gate.origin, cookie=None):
         headers = [(b"host", host.encode()), (b"origin", origin.encode())]
         if cookie:
             headers.append((b"cookie", f"{COOKIE}={cookie}".encode()))
@@ -90,6 +92,8 @@ def test_asgi_denies_untrusted_clients():
         asyncio.run(gate(scope, None, send))
         return sent
 
+    other = "127.0.0.1:18510" if port == 8510 else HOST
+    assert request("http", "/media/file.wav", cookie=token, host=other)[0]["status"] == 403
     assert request("http", "/media/file.wav")[0]["status"] == 403
     assert request("websocket", "/_stcore/stream")[0]["code"] == 1008
     assert request("http", "/media/file.wav", cookie=token, host="localhost:8510")[0]["status"] == 403

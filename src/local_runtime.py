@@ -13,7 +13,7 @@ from uuid import uuid4
 import webbrowser
 
 from src.child_environment import child_environment
-from src.local_session import COOKIE, ORIGIN, LocalSession
+from src.local_session import COOKIE, DEFAULT_PORT, LocalSession
 from src.local_store import LocalStore
 from src.windows_stand import contain_native_processes, reachable
 
@@ -120,7 +120,7 @@ class Services:
         while not self.stop.wait(.2) and monotonic() < deadline:
             if server.started:
                 try:
-                    with CLIENT.open(ORIGIN, timeout=2) as response:
+                    with CLIENT.open(self.session.origin, timeout=2) as response:
                         if response.status == 200:
                             break
                 except OSError:
@@ -129,7 +129,7 @@ class Services:
             server.should_exit = True
             return
         self.ready_event.set()
-        print("Сайт готов. Адрес", ORIGIN)
+        print("Сайт готов. Адрес", self.session.origin)
         print("Для повторного входа нажмите Enter. Для остановки нажмите Ctrl+C.")
         self.open_browser()
         if sys.stdin and sys.stdin.isatty():
@@ -137,7 +137,7 @@ class Services:
                 self.open_browser()
 
 
-def serve(root, subject, monitoring):
+def serve(root, subject, monitoring, *, port=DEFAULT_PORT):
     import streamlit as st
     from streamlit import config
     import uvicorn
@@ -145,19 +145,19 @@ def serve(root, subject, monitoring):
     global _current
     os.chdir(root)
     config.get_config_options(force_reparse=True, options_from_flags={
-        "server.address": "127.0.0.1", "server.port": 8510, "server.headless": True,
+        "server.address": "127.0.0.1", "server.port": port, "server.headless": True,
         "server.enableCORS": True, "server.enableXsrfProtection": True,
         "server.enableStaticServing": False, "server.fileWatcherType": "none",
         "server.cookieSecret": secrets.token_hex(32), "server.maxMessageSize": 128,
         "global.minCachedMessageSize": 1073741824, "browser.gatherUsageStats": False,
-        "browser.serverAddress": "127.0.0.1", "browser.serverPort": 8510,
+        "browser.serverAddress": "127.0.0.1", "browser.serverPort": port,
         "client.showErrorDetails": "none", "client.toolbarMode": "viewer", "secrets.files": [],
     })
     with ExitStack() as stack:
         listener = stack.enter_context(socket.socket())
         if os.name == "nt":
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-        listener.bind(("127.0.0.1", 8510))
+        listener.bind(("127.0.0.1", port))
         listener.listen(32)
         containment = contain_native_processes()
         store = LocalStore(root, subject)
@@ -185,8 +185,8 @@ def serve(root, subject, monitoring):
                     services.start_monitor()
             except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError):
                 print("Дополнительный мониторинг недоступен. Сайт продолжает работу.")
-        services.session = LocalSession(st.App(str(ROOT / "local_app.py")))
-        server = uvicorn.Server(uvicorn.Config(services.session, host="127.0.0.1", port=8510,
+        services.session = LocalSession(st.App(str(ROOT / "local_app.py")), port=port)
+        server = uvicorn.Server(uvicorn.Config(services.session, host="127.0.0.1", port=port,
                                                 proxy_headers=False, access_log=False, log_level="warning",
                                                 ws_max_size=128 * 1024**2, timeout_graceful_shutdown=4))
         Thread(target=services.launch_browser, args=(server,), daemon=True).start()

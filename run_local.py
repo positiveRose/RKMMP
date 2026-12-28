@@ -10,12 +10,16 @@ ROOT = Path(__file__).resolve().parent
 
 def options():
     parser = argparse.ArgumentParser(description="РКММП • локальная обработка и поиск")
+    parser.add_argument("--port", type=int, default=8510, help="Порт на 127.0.0.1 (по умолчанию 8510)")
     parser.add_argument("--home", type=Path, default=Path(os.environ.get("LOCALAPPDATA") or Path.home()))
     parser.add_argument("--hf-home", type=Path, help="Каталог кеша Hugging Face с моделями")
     parser.add_argument("--cuda12-bin", type=Path, help="Каталог проверенных библиотек CUDA 12 для CTranslate2")
     parser.add_argument("--e5", type=Path, help="Локальный снимок multilingual-e5-small")
     parser.add_argument("--monitoring-root", type=Path, help="Проверенная установка Prometheus и Grafana")
-    return parser.parse_args()
+    args = parser.parse_args()
+    if not 1 <= args.port <= 65535:
+        parser.error("Порт должен быть от 1 до 65535.")
+    return args
 
 
 def isolate():
@@ -79,7 +83,7 @@ def main():
         with process_lock(root / "launcher.lock"):
             local_disk(root)
             from src.local_runtime import serve
-            serve(root, subject, args.monitoring_root)
+            serve(root, subject, args.monitoring_root, port=args.port)
     except KeyboardInterrupt:
         return 0
     except ImportError:
@@ -87,7 +91,7 @@ def main():
     except TimeoutError:
         print("Сайт уже запущен. Для повторного входа нажмите Enter в первом окне.")
     except (OSError, RuntimeError, ValueError, TypeError, sqlite3.Error) as error:
-        print("Запуск остановлен. Проверьте права, свободное место, профиль и порт 8510.",
+        print("Запуск остановлен. Проверьте права, свободное место, профиль и порт", args.port,
               type(error).__name__)
     else:
         return 0
