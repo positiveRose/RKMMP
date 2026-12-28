@@ -116,6 +116,8 @@ class Site:
         st.sidebar.caption("Локальная библиотека")
         if notice := self.state.pop("notice", None):
             st.success(notice)
+        if warning := self.state.pop("history_warning", None):
+            st.warning(warning)
         try:
             page.run()
         except JobRejected as error:
@@ -594,7 +596,10 @@ class Site:
         self.state.last_scope = scope
         self.state.offered_snapshot = snapshot
         methods = METHODS if self.e5 else ("BM25",)
-        with st.form("search", clear_on_submit=True):
+        # Rotate the form after submitting. A rapid second click must not send
+        # a cleared question or reuse consent from the previous form.
+        form_id = self.state.get("search_form_id", 0)
+        with st.form(f"search_{form_id}"):
             query = st.text_input("Вопрос", max_chars=2000)
             method = st.selectbox("Метод поиска", methods,
                                   index=methods.index(self.prefs.method) if self.prefs.method in methods else 0)
@@ -607,6 +612,7 @@ class Site:
         if not self.external:
             st.caption("DeepSeek не настроен. Поиск и локальная генерация доступны отдельно.")
         if submit:
+            self.state.search_form_id = form_id + 1
             if old_snapshot != snapshot or previous_scope != scope:
                 self.state.pop("result", None)
                 st.warning("Документы или фильтры изменились. Проверьте область поиска и подтвердите запрос заново.")
@@ -642,9 +648,10 @@ class Site:
                 try:
                     if self.store.preferences().history:
                         if not self.store.history.record(query, self.state.actual_method, snapshot, hits, answer):
-                            st.warning("Вопрос или ответ содержит чувствительные данные. История не сохранена.")
+                            self.state.history_warning = "Вопрос или ответ содержит чувствительные данные. История не сохранена."
                 except ERRORS:
-                    st.warning("История не сохранена. Проверьте хранилище.")
+                    self.state.history_warning = "История не сохранена. Проверьте хранилище."
+            st.rerun()
         if "result" not in self.state:
             return
         prev_scope, (snapshot, hits, answer, context, failure), question = self.state.result
