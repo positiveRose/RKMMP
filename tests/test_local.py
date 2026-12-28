@@ -251,10 +251,15 @@ def test_local_direct_reload_requires_cookie():
         asyncio.run(gate(scope, receive, send))
         return messages[0]["status"], dict(messages[0]["headers"])
 
+    path = "/_local/recording/" + "a" * 32
+    assert call(path)[0] == 403
     assert call("/transcripts")[0] == 403
     ticket = gate.issue().split("#")[-1].encode()
     status, headers = call("/_local/login", body=ticket)
     assert status == 204 and b"HttpOnly" in headers[b"set-cookie"]
     cookie = headers[b"set-cookie"].decode().split(";")[0]
+    assert call(path, cookie)[0] == 404
+    assert call("/_local/recording/..", cookie)[0] == 404
+    assert call(path, cookie, origin="http://127.0.0.1:8080")[0] == 403
     assert call("/transcripts", cookie)[1][b"location"] == b"/?page=transcripts"
     assert call("/transcripts", cookie, origin="http://127.0.0.1:8080")[0] == 403

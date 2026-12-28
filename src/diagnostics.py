@@ -35,7 +35,10 @@ def uncovered_turns(turns, segments, duration):
 def result_diagnostics(transcription, segments, turns, duration, diagnostics):
     """The same diagnostic contract for normal runs and resumed acceptance runs."""
     uncovered = uncovered_turns(turns, segments, duration)
-    warnings = diagnostic_messages(diagnostics)
+    explained = {(item.get("start"), item.get("end")) for item in diagnostics
+                 if item["code"] in {"word_time_invalid", "word_order_invalid", "word_times_missing"}}
+    warnings = diagnostic_messages(item for item in diagnostics if item["code"] != "segment_fallback"
+                                   or (item.get("start"), item.get("end")) not in explained)
     if uncovered:
         warnings.append('Есть акустические интервалы без результата ASR; это кандидаты для прослушивания, не доказанные пропуски речи.')
     return {'warnings': warnings, 'alignment_diagnostics': diagnostics,

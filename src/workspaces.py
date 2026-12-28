@@ -203,7 +203,7 @@ class AudioWorkspace:
                 before = batch[-1]
             page.extend(nlargest(50 - len(page), (name for name in self._manual_results()
                                                  if before is None or name < before)))
-        return tuple(sorted(page, reverse=True))
+        return tuple(page)
 
     def result(self, reference):
         return Dialogue.from_dict(json.loads(self.read(reference, "json").decode("utf-8")))

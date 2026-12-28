@@ -185,7 +185,7 @@ def serve(root, subject, monitoring, *, port=DEFAULT_PORT):
                     services.start_monitor()
             except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError):
                 print("Дополнительный мониторинг недоступен. Сайт продолжает работу.")
-        services.session = LocalSession(st.App(str(ROOT / "local_app.py")), port=port)
+        services.session = LocalSession(st.App(str(ROOT / "local_app.py")), port=port, store=store)
         server = uvicorn.Server(uvicorn.Config(services.session, host="127.0.0.1", port=port,
                                                 proxy_headers=False, access_log=False, log_level="warning",
                                                 ws_max_size=128 * 1024**2, timeout_graceful_shutdown=4))

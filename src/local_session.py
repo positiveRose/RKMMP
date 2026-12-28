@@ -1,11 +1,16 @@
 """Single-owner ASGI boundary for the local Streamlit app."""
 from hmac import compare_digest
+import sqlite3
+from starlette.concurrency import run_in_threadpool
 import secrets
 from threading import Lock
 from time import monotonic
 
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, RedirectResponse, Response
+from starlette.responses import FileResponse, HTMLResponse, RedirectResponse, Response
+
+from src.access import ID
+from src.audio_processor import SUPPORTED
 
 DEFAULT_PORT = 8510
 HOST = f"127.0.0.1:{DEFAULT_PORT}"
@@ -29,11 +34,12 @@ if (ticket) {
 
 
 class LocalSession:
-    def __init__(self, app, *, port=DEFAULT_PORT):
+    def __init__(self, app, *, port=DEFAULT_PORT, store=None):
         if type(port) is not int or not 1 <= port <= 65535:
             raise ValueError("Invalid local port")
         self.host = f"127.0.0.1:{port}"
         self.origin = "http://" + self.host
+        self.store = store
         self.app = app
         self.lock = Lock()
         self.ticket = ""
@@ -59,6 +65,23 @@ class LocalSession:
 
     def valid(self, value):
         return bool(value and self.sessions.get(value, 0) > monotonic())
+
+    def recording(self, key):
+        # Only a job identifier can cross this boundary. Never resolve a browser path.
+        if self.store is None or not ID.fullmatch(key):
+            return Response(status_code=404)
+        try:
+            self.store.renew()
+            data = self.store.audio.result(key)
+            source = self.store.recording(key, data)
+            if source is None or source.suffix not in SUPPORTED:
+                return Response(status_code=404)
+            mime = {".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".mp4": "video/mp4"}
+            return FileResponse(source, media_type=mime.get(source.suffix, "audio/" + source.suffix[1:]),
+                                headers={"X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
+                                         "Cross-Origin-Resource-Policy": "same-origin"})
+        except (OSError, ValueError, RuntimeError, sqlite3.Error, KeyError, TypeError):
+            return Response(status_code=404)
 
     async def __call__(self, scope, receive, send):
         if scope["type"] == "lifespan":
@@ -93,7 +116,11 @@ class LocalSession:
                     response.set_cookie(COOKIE, session, httponly=True, samesite="strict")
         elif allowed and self.valid(request.cookies.get(COOKIE)) and request.url.path != "/_local/start":
             page = request.url.path.strip("/")
-            if request.method == "GET" and page in {"audio", "transcripts", "documents", "questions",
+            if request.url.path.startswith("/_local/recording/"):
+                if request.method in ("GET", "HEAD") and not request.url.query:
+                    key = request.url.path.removeprefix("/_local/recording/")
+                    response = await run_in_threadpool(self.recording, key)
+            elif request.method == "GET" and page in {"audio", "transcripts", "documents", "questions",
                                                     "history", "monitoring", "settings"}:
                 response = RedirectResponse("/?page=" + page)
             elif request.method in ("GET", "HEAD") or same:
