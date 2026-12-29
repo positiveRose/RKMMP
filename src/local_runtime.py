@@ -161,6 +161,8 @@ def serve(root, subject, monitoring, *, port=DEFAULT_PORT):
         listener.listen(32)
         containment = contain_native_processes()
         store = LocalStore(root, subject)
+        from src.local_preview import recover_previews
+        recover_previews(store)
         services = Services(store, monitoring)
         stack.callback(services.close)
         _current = services

@@ -52,19 +52,26 @@ def deepseek_generator(owner, *, authorize=None):
     return AnswerGenerator(DeepSeekBackend(client, "streamlit-grounded-v1:" + owner, authorize=authorize), client.max_output)
 
 
-def display_source(chunk, source_id=None):
+def display_source(chunk, source_id=None, *, compact=False):
     if source_id is None:
         st.subheader(f"Фрагмент {chunk.id[:10]}", anchor=f"source-{chunk.id}")
     st.text(f"{chunk.name} · символы {chunk.start}–{chunk.end}")
-    st.text(f"Document ID: {chunk.document_id}\nВерсия: {chunk.version}\nChunk ID: {chunk.id}")
+    details = f"Document ID: {chunk.document_id}\nВерсия: {chunk.version}\nChunk ID: {chunk.id}"
+    if compact:
+        with st.expander("Сведения об источнике"):
+            st.text(details)
+    else:
+        st.text(details)
     for block in chunk.blocks:
         if block.speaker is None:
             continue
         label = "UNKNOWN" if block.speaker == "UNKNOWN" else (block.speaker_name or block.speaker)
-        if block.speaker != "UNKNOWN" and block.speaker_name:
+        if compact and block.speaker == "UNKNOWN":
+            label = "Не определён"
+        if not compact and block.speaker != "UNKNOWN" and block.speaker_name:
             label += f" ({block.speaker})"
         if block.uncertain:
-            label += " · uncertain"
+            label += " · Неуверенно" if compact else " · uncertain"
         if block.start_seconds is not None:
             label += f" · {block.start_seconds:.3f}–{block.end_seconds:.3f} с"
         label += f" · символы {max(chunk.start, block.start)}–{min(chunk.end, block.end)}"

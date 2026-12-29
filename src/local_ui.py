@@ -19,7 +19,9 @@ from src.rag.answers import AnswerGenerator
 from src.rag.deepseek import DeepSeek, DeepSeekBackend
 from src.rag.embeddings import REVISION
 from src.rag.external_budget import Ledger, Policy
-from src.ui_audio import downloads, edited_dialogue, player
+from src.ui_audio import player
+from src.local_editor import version_labels, edit, current_segments
+from src.local_preview import Upload, listen
 from src.ui_search import MAX_QUESTION_LENGTH, display_source, search
 
 STATUS = {"queued": "В очереди", "running": "Обрабатывается", "retry_wait": "Ожидает повтора",
@@ -42,6 +44,11 @@ CSS = """
 [data-testid="stText"] {white-space:pre-wrap; overflow-wrap:anywhere}
 h1,h2,h3 {letter-spacing:-.035em; overflow-wrap:anywhere}
 [data-testid="stButton"] button {min-height:2.6rem; border-radius:.65rem}
+@media (min-height: 640px) and (min-width: 720px) {
+  [data-testid="stLayoutWrapper"]:has(> .st-key-recording_player) {
+    position: sticky; top: 3.75rem; z-index: 3; background: var(--background-color)
+  }
+}
 @media (max-width: 650px) {
   .block-container {padding-inline:1rem; padding-top:3rem}
   [data-testid="stHorizontalBlock"] {flex-wrap:wrap}
@@ -212,7 +219,12 @@ class Site:
         device = st.selectbox("Устройство", DEVICE.keys(), index=list(DEVICE).index(self.prefs.device),
                               format_func=DEVICE.get, help="Автоматически: сначала GPU, при ошибке — CPU.")
         count = st.number_input("Количество говорящих (0 — автоматически)", 0, 50, 0)
+        filters = self.sound_options(uploaded)
         with st.expander("Параметры распознавания"):
+            language = st.selectbox("Язык записи", ["ru", "en", "de", "fr", "es", "uk", None],
+                                    format_func=lambda value: {"ru": "Русский", "en": "Английский", "de": "Немецкий",
+                                                              "fr": "Французский", "es": "Испанский", "uk": "Украинский",
+                                                              None: "Определить автоматически"}[value])
             beam = st.number_input("Размер луча поиска", 1, 10, 5)
             vad = st.checkbox("Фильтр речевой активности (VAD)", True)
             context = st.checkbox("Учитывать текст предыдущего сегмента")
@@ -231,6 +243,7 @@ class Site:
             with correlation() as op, observe("audio_upload"):
                 job = self.audio.enqueue(uploaded.name, uploaded.getbuffer(),
                                          Settings(model=model, device=device, num_speakers=count or None,
+                                                  language=language, **filters,
                                                   beam_size=beam, vad_filter=vad,
                                                   condition_on_previous_text=context), correlation_id=op)
             self.state.notice = "Задание принято · " + job[:8]
@@ -239,6 +252,74 @@ class Site:
         if st.button("Обновить состояния"):
             st.rerun()
         self.jobs()
+
+    def sound_options(self, uploaded):
+        from hashlib import sha256
+        from src.local_session import COOKIE
+
+        def reset():
+            for key in ("noise", "normalize", "hum", "use_filtered", "preview_start"):
+                self.state.pop(key, None)
+
+        with st.expander("Улучшение качества звука"):
+            levels = {0: "Выключено", 6: "Слабое", 12: "Среднее", 18: "Сильное"}
+            noise = st.selectbox("Шумоподавление", levels, format_func=levels.get, key="noise",
+                                 help="Уменьшает фоновый шум. Сильная обработка может изменить звучание речи.")
+            normalize = st.checkbox("Нормализовать громкость", key="normalize",
+                                    help="Выравнивает общий уровень записи с ограничением усиления и пиков.")
+            hum = st.checkbox("Уменьшить низкочастотный гул", key="hum",
+                              help="Ослабляет частоты ниже 80 Гц.")
+            enabled = bool(noise or normalize or hum)
+            if noise == 18:
+                st.warning("Сильная обработка может изменить звучание речи. Сравните фрагменты.")
+            start = st.number_input("Начало фрагмента, с", min_value=0., max_value=float(self.audio.queue.limits.duration),
+                                    step=1., format="%.3f", key="preview_start")
+            st.caption("Первые 15 секунд от выбранной позиции. Оригинал сохраняется без изменений.")
+            identity = (uploaded.file_id, sha256(uploaded.getbuffer()).digest(), noise, normalize, hum, start) if uploaded else None
+            if identity != self.state.get("sound_identity"):
+                self.services.session.downloads.discard(self.state.pop("sound_download", None))
+                previous = self.state.get("sound_identity")
+                if not identity or not previous or identity[:-1] != previous[:-1]:
+                    self.state.pop("use_filtered", None)
+                for key in ("sound_preview", "sound_upload"):
+                    self.state.pop(key, None)
+                self.state.sound_identity = identity
+            buttons = st.columns(3)
+            preview = buttons[0].button("Прослушать фрагмент", disabled=not uploaded)
+            download = buttons[1].button("Подготовить WAV", disabled=not uploaded or not enabled)
+            buttons[2].button("Сбросить настройки", on_click=reset)
+            if preview or download:
+                from src.audio_enhancement import Enhancement
+                upload = Upload(Path(uploaded.name).suffix.lower(), uploaded.getvalue(),
+                                Enhancement(noise, normalize, hum))
+                if preview:
+                    self.state.pop("sound_preview", None)
+                    try:
+                        with st.spinner("Подготовка фрагмента…"):
+                            self.state.sound_preview = listen(self.store, upload, start)
+                    except (OSError, ValueError, RuntimeError, ImportError, sqlite3.Error):
+                        st.warning("Не удалось прочитать запись. Проверьте формат, длительность и начало фрагмента.")
+                if download:
+                    gate = self.services.session
+                    gate.downloads.discard(self.state.pop("sound_download", None))
+                    self.state.sound_upload = upload
+                    self.state.sound_download = gate.downloads.register(gate, st.context.cookies.get(COOKIE), upload)
+            if result := self.state.get("sound_preview"):
+                info, level, original, processed = result
+                st.caption(f"{timestamp(level.duration)} · {info.sample_rate} Гц · Каналов: {info.channels}")
+                if level.quiet:
+                    st.warning("Запись тихая. Попробуйте нормализацию громкости.")
+                if level.clipping:
+                    st.warning("Есть пики на пределе диапазона. Возможно искажение звука.")
+                from src.local_preview import preview_players
+                preview_players(original, processed)
+            if key := self.state.get("sound_download"):
+                st.html(f'<a href="/_local/download/{key}" download="cleaned.wav">Скачать очищенный WAV целиком</a>')
+                st.caption("Ссылка действует две минуты для одного скачивания. Для повтора подготовьте WAV заново.")
+            use = st.checkbox("Использовать очищенную запись для расшифровки", disabled=not enabled,
+                              key="use_filtered")
+            st.info("Для распознавания и разделения голосов используется " + ("очищенная запись." if use else "оригинал."))
+            return dict(noise_reduction=noise, normalize_volume=normalize, remove_hum=hum) if use else {}
 
     def history(self):
         st.title("История")
@@ -399,11 +480,10 @@ class Site:
         if not choices:
             st.warning("Нет доступных результатов.")
             return
-        labels = {key: (self.audio.queue.get(self.store.access.identity, key).source_name
-                        if len(key) == 32 else self.audio.result(key).source) for key in choices}
+        labels = version_labels(self.store, [*choices, ref] if ref else choices)
         selected = st.selectbox("Сохранённые результаты", choices,
                                 index=choices.index(ref) if ref in choices else 0, key="selected_version",
-                                format_func=lambda key: f"{labels[key]} · {key[-8:]}")
+                                format_func=labels.__getitem__)
         if st.button("Открыть результат"):
             self.state.update(selected_ref=selected, seek=0)
             self.state.seek_revision = self.state.get("seek_revision", 0) + 1
@@ -413,9 +493,17 @@ class Site:
         if selected != ref:
             st.info("Чтобы перейти к выбранной версии, нажмите «Открыть результат».")
         data = self.audio.result(ref)
-        st.text(data.source)
+        if selected != ref:
+            st.text(labels[ref])
         st.caption(f"{timestamp(data.duration)} · Говорящих: {len(data.speakers)} · "
-                   f"Версия {ref[-8:]} · {data.metadata.get('transcription_device', '—')}")
+                   f"{data.metadata.get('transcription_device', '—')}")
+        with st.expander("Дополнительные сведения"):
+            st.text(f"Технический идентификатор версии: {ref}")
+            if settings := data.metadata.get("enhancement"):
+                st.text("Расшифрована очищенная запись · WAV, 16 кГц, моно")
+                st.text(f"Шумоподавление: {settings['noise_reduction']} дБ · "
+                        f"Нормализация: {'да' if settings['normalize_volume'] else 'нет'} · "
+                        f"Фильтр гула: {'да' if settings['remove_hum'] else 'нет'}")
         warnings = list(dict.fromkeys(data.metadata.get("warnings", [])))
         if warnings or data.metadata.get("unaligned_asr") or data.overlaps:
             with st.expander("Диагностика · предупреждения и перекрытия"):
@@ -437,169 +525,18 @@ class Site:
             source = self.store.recording(ref, data)
         except ERRORS:
             source = None
+        position = None
         if source:
             start = self.state.get("seek", 0)
             job = self.store.job(ref, data)
-            player(job.id, start, self.state.get("seek_revision", 0), source.suffix == ".mp4")
-            st.caption("Позиция " + timestamp(start))
+            with st.container(key="recording_player"):
+                position = player(job.id, start, self.state.get("seek_revision", 0), source.suffix == ".mp4",
+                                  cleaned=bool(data.metadata.get("enhancement")),
+                                  segments=current_segments(self.store, ref, data,
+                                                            session_draft=self.state.get("draft_" + ref)), ref=ref)
         else:
             st.info("Исходная запись недоступна. Текст и экспорт сохранены.")
-        self.edit(ref, data, source is not None)
-
-    def transcript_actions(self, ref, data, draft, rev, base):
-        save, export, index, search = st.columns(4)
-        if save.button("Сохранить новую версию", type="primary",
-                       disabled=not draft or self.state.get(base + "_conflict", False)):
-            rows = [{**s, **draft.get(str(i), {})} for i, s in enumerate(data.to_dict()["segments"])]
-            if any(not s["text"].strip() for s in rows):
-                st.warning("Заполните пустые реплики.")
-                return
-            with observe("manual_export"):
-                edited = edited_dialogue(data.to_dict(), rows)
-                edited.speakers.update(draft.get("names", {}))
-                saved = self.store.publish(ref, edited, rev)
-            self.state.pop(base, None)
-            self.state.pop("selected_version", None)
-            self.state.update(selected_ref=saved, notice="Сохранена новая версия.", seek=0)
-            self.state.seek_revision = self.state.get("seek_revision", 0) + 1
-            st.rerun()
-        with export.popover("Скачать версию"):
-            if draft:
-                st.caption("Экспортируется сохранённая версия без черновика.")
-            downloads(self.audio, ref)
-        if index.button("Добавить в базу знаний", disabled=bool(draft)):
-            from src.rag.documents import MAX_FILE
-            if len(self.audio.read(ref, "json")) > MAX_FILE:
-                st.warning("Для индексации нужен JSON до 8 МиБ. Экспорт по-прежнему доступен.")
-                return
-            with observe("import"):
-                doc, outcome = self.store.index(ref)
-            self.state.notice = {"added": "Расшифровка добавлена.", "updated": "Индекс обновлён.",
-                                 "duplicate": "Эта версия уже в базе знаний."}[outcome]
-            self.state["document_scope"] = doc.id
-            self.state.pop("result", None)
-            self.state.pop("last_scope", None)
-            st.rerun()
-        if search.button("Перейти к вопросам"):
-            self.go("questions")
-
-    def edit(self, ref, data, playable):
-        rev, changes = self.store.draft(ref)
-        base = "draft_" + ref
-        if base not in self.state:
-            self.state[base] = (rev, changes)
-        saved_rev, draft = self.state[base]
-        if rev != saved_rev:
-            st.warning("Черновик изменён в другой вкладке. Скопируйте свои правки перед обновлением.")
-            for speaker, label in draft.get("names", {}).items():
-                st.text(f"{speaker} · {label}")
-            for i, row in sorted((i, row) for i, row in draft.items() if i != "names"):
-                st.text(f"Реплика {int(i) + 1} · {row.get('speaker', '')}")
-                st.code(row.get("text", ""), language=None, wrap_lines=True)
-            if st.button("Загрузить сохранённый черновик"):
-                self.state.pop(base)
-                for key in list(self.state):
-                    if key.startswith(base + "_"):
-                        self.state.pop(key, None)
-                st.rerun()
-            return
-        if self.state.get(base + "_conflict"):
-            st.error("Черновик не сохранён. Проверьте свободное место и повторите запись до ухода со страницы.")
-            if st.button("Повторить запись черновика"):
-                revision = self.store.save_draft(ref, saved_rev, draft)
-                self.state[base] = (revision, draft)
-                self.state.pop(base + "_conflict")
-                st.rerun()
-        if draft:
-            st.info("Есть черновик. Для экспорта и поиска сохраните новую версию.")
-        self.transcript_actions(ref, data, draft, rev, base)
-        if not data.segments:
-            st.info("Реплик с временными метками нет.")
-            return
-
-        def changed(i, field, key, *, value=None):
-            revision, edited = self.state[base]
-            edited = {**edited, str(i): {**edited.get(str(i), {}), field: self.state[key] if value is None else value}}
-            try:
-                revision = self.store.save_draft(ref, revision, edited)
-                self.state.pop(base + "_conflict", None)
-            except ERRORS:
-                self.state[base + "_conflict"] = True
-            self.state[base] = (revision, edited)
-
-        names = {**data.speakers, **draft.get("names", {})}
-        options = [None, *names]
-        with st.popover("Переименовать говорящего", disabled=not names):
-            voice = st.selectbox("Говорящий для переименования", list(names),
-                                 format_func=lambda value: names[value] + " · " + value)
-            if voice:
-                label = st.text_input("Имя во всей расшифровке", value=names[voice], max_chars=64,
-                                      key=f"{base}_name_{voice}").strip()
-                if st.button("Применить имя", disabled=not label):
-                    if any(label.casefold() == name.strip().casefold() for key, name in names.items() if key != voice):
-                        st.warning("Выберите другое имя, чтобы различать говорящих.")
-                    else:
-                        changed("names", voice, f"{base}_name_{voice}", value=label)
-                        st.rerun()
-
-        left, middle, right = st.columns([3, 2, 2])
-        query = left.text_input("Найти в расшифровке", key=base + "_search").strip().casefold()
-        speaker_filter = middle.selectbox("Говорящий", ["all", *options], key=base + "_filter",
-                                          format_func=lambda v: "Все" if v == "all" else names.get(v, "Не определён"))
-        uncertain = right.checkbox("Только неуверенные", key=base + "_uncertain")
-        visible = []
-        editing = self.state.get(base + "_editing")
-        for i, segment in enumerate(data.segments):
-            row = draft.get(str(i), {})
-            speaker = row.get("speaker", segment.speaker)
-            text = row.get("text", segment.text)
-            if i == editing:
-                visible.append((i, segment, speaker, text))
-                continue
-            if (speaker_filter != "all" and speaker != speaker_filter) or query not in text.casefold():
-                continue
-            if uncertain and not (speaker is None or (speaker == segment.speaker and segment.uncertain)):
-                continue
-            visible.append((i, segment, speaker, text))
-        st.caption(f"Реплик {len(visible)} из {len(data.segments)} · Правки сохраняются после выхода из поля.")
-        if not visible:
-            st.info("Реплик по этим условиям нет.")
-            return
-        offset = self.page_number(len(visible), "Страница реплик", key=f"{base}_page_{len(visible)}")
-        if editing is not None:
-            current = next((idx for idx, row in enumerate(visible) if row[0] == editing), None)
-            if current is not None and not offset <= current < offset + 50:
-                st.info("Завершите редактирование перед переходом на другую страницу.")
-                offset = current // 50 * 50
-        for i, segment, speaker, text in visible[offset:offset+50]:
-            clock, content, controls = st.columns([2, 6, 2], vertical_alignment="top")
-            clock.caption(timestamp(segment.start) + " – " + timestamp(segment.end))
-            clock.text(names.get(speaker, "Не определён"))
-            if speaker:
-                clock.caption(speaker)
-            if segment.overlapping_speakers:
-                clock.caption("Перекрытие")
-            if speaker is None or (speaker == segment.speaker and segment.uncertain):
-                clock.caption("Неуверенно")
-            content.text(text)
-            if playable and controls.button("К фрагменту", key=f"seek_{i}"):
-                self.state.seek = segment.start
-                self.state.seek_revision = self.state.get("seek_revision", 0) + 1
-                st.rerun()
-            if controls.button("Изменить", key=f"edit_{i}"):
-                self.state[base + "_editing"] = i
-                st.rerun()
-            if editing == i:
-                with st.container(border=True):
-                    key = f"{base}_{i}_speaker"
-                    st.selectbox("Говорящий реплики", options, index=options.index(speaker),
-                                 format_func=lambda x: names.get(x, "Не определён"),
-                                 key=key, on_change=changed, args=(i, "speaker", key))
-                    key = f"{base}_{i}_text"
-                    st.text_area("Текст реплики", text, key=key, on_change=changed, args=(i, "text", key))
-                    if st.button("Готово", key=f"done_{i}"):
-                        self.state.pop(base + "_editing", None)
-                        st.rerun()
+        edit(self, ref, data, source is not None, position=position)
 
     def source(self, doc):
         try:
@@ -686,8 +623,11 @@ class Site:
             speakers = sorted({b.speaker for b in doc.blocks if b.speaker}) if doc else []
             if self.state.get("speaker") not in speakers:
                 self.state.pop("speaker", None)
-            speaker = st.selectbox("ID говорящего", [None, *speakers], key="speaker",
-                                   format_func=lambda x: x or "Все говорящие", disabled=not speakers)
+            names = {b.speaker: b.speaker_name for b in doc.blocks if b.speaker_name} if doc else {}
+            names["UNKNOWN"] = "Не определён"
+            speaker = st.selectbox("Говорящий", [None, *speakers], key="speaker",
+                                   format_func=lambda x: names.get(x, x) if x else "Все говорящие",
+                                   disabled=not speakers)
             interval = None
             if st.checkbox("Ограничить время реплик", key="limit_time"):
                 start = st.number_input("Начало, с", min_value=0.0, value=0.0, key="start_time")
@@ -773,7 +713,7 @@ class Site:
             for name, chunk in context.sources.items():
                 if chunk in answer.sources:
                     with st.expander(f"Источник {name} · {chunk.name}"):
-                        display_source(chunk, name)
+                        display_source(chunk, name, compact=True)
             if context.exclusions:
                 st.caption(f"Фрагментов вне контекста модели — {len(context.exclusions)}.")
         if not hits:
@@ -783,7 +723,7 @@ class Site:
         for idx, hit in enumerate(hits, 1):
             chunk = hit.chunk
             with st.expander(f"{idx}. {chunk.name} · {chunk.start}–{chunk.end}", expanded=True):
-                display_source(chunk, str(idx))
+                display_source(chunk, str(idx), compact=True)
                 ref = self.source(docs[chunk.document_id])
                 if ref:
                     for block in chunk.blocks:

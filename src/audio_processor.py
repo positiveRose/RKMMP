@@ -41,7 +41,7 @@ def prepare_audio(source: Path, directory: Path, *, max_duration=None, runner=No
         # Restrict demuxing to supported local containers and cap the decoded output.
         command[5:5] = ["-protocol_whitelist", "file,pipe", "-format_whitelist",
                         "wav,mp3,mov,flac,matroska,webm"]
-        command[-1:-1] = ["-t", str(max_duration + .125)]
+        command[-1:-1] = ["-t", str(max_duration + .125), "-fs", str(int((max_duration + 1) * 32000))]
     try:
         if runner is None:
             done = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

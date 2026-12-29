@@ -92,6 +92,9 @@ class Execution:
                 versions[package] = None
         self.context = dict(version=FORMAT_VERSION, owner=job.owner, job=job.id, input=job.digest,
                             settings=job.settings, duration_limit=job.duration_limit, versions=versions)
+        settings = json.loads(job.settings)
+        if any(settings.get(k) for k in ("noise_reduction", "normalize_volume", "remove_hum")):
+            self.context["enhancement_revision"] = 1
         self.parent = ""
         self.reused = []
         self.export_reference = None
@@ -179,7 +182,9 @@ class Execution:
             generation, value,digest = saved
             audio = self.queue.attempt_root(self.job,generation) / "prepared.wav"
             try:
-                if (checksum(audio)==value["digest"] and
+                original_ok = ("original_digest" not in value or
+                               checksum(audio.with_name("original.wav")) == value["original_digest"])
+                if (original_ok and checksum(audio)==value["digest"] and
                         0 < value["duration"] <= self.job.duration_limit):
                     self.parent = digest
                     self.reused.append("prepare")
@@ -191,8 +196,16 @@ class Execution:
         with audio.open("rb+") as file:
             os.fsync(file.fileno())
         audio.replace(frozen)
+        value = {"digest": checksum(frozen), "duration": duration}
+        # Matroska playback needs an unfiltered browser-compatible track.
+        if self.job.suffix == ".mkv" and "enhancement_revision" in self.context:
+            original = audio.with_name("original.wav")
+            with original.open("rb+") as file:
+                os.fsync(file.fileno())
+            original.replace(self.root / "original.wav")
+            value["original_digest"] = checksum(self.root / "original.wav")
         sync_directory(self.root)
-        self._publish("prepare",{"digest":checksum(frozen),"duration":duration})
+        self._publish("prepare", value)
         return frozen,duration
 
     def export(self, function):

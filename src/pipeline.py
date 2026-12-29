@@ -10,7 +10,7 @@ import importlib.metadata
 import uuid
 from config import ROOT, Settings, OUTPUTS
 from src.audio_processor import prepare_audio
-from src.audio_checkpoint import MAX_SESSION_EXPORT
+from src.audio_checkpoint import MAX_SESSION_EXPORT, checksum
 from src.alignment import align, bounded_speakers, overlapping_intervals
 from src.models import Dialogue, TranscriptSegment, Word
 from src.document_export import export_documents
@@ -106,19 +106,38 @@ def _process_recording(source, settings, progress, source_name, measurement, out
             warnings.extend(result.get("_stage_warnings", ()))
         return result
     options = dict(runner=execution.run, gpu_lock=execution.gpu_lock) if execution else {}
+
+    def prepare():
+        if not settings.enhanced:
+            if execution:
+                return prepare_audio(source, work, max_duration=execution.job.duration_limit, runner=execution.run)
+            return prepare_audio(source, work)
+        from src.audio_enhancement import Enhancement, enhance
+        from src.audio_jobs import Limits
+        limits = execution.queue.limits if execution else Limits()
+        duration_limit = execution.job.duration_limit if execution else limits.duration
+        runner = execution.run if execution else None
+        before = checksum(source)
+        decoded, length = prepare_audio(source, work, max_duration=duration_limit, runner=runner)
+        filtered = work / f"audio_{uuid.uuid4().hex}.wav"
+        filters = Enhancement(settings.noise_reduction, settings.normalize_volume, settings.remove_hum)
+        enhance(decoded, filtered, filters, runner=runner, max_duration=duration_limit,
+                reserve=limits.reserve_mib * 1024**2)
+        if checksum(source) != before or (execution and before != execution.job.digest):
+            raise ValueError("Оригинал изменился во время обработки.")
+        if execution and execution.job.suffix == ".mkv":
+            decoded.replace(work / "original.wav")
+        return filtered, length
+
     with tempfile.TemporaryDirectory(prefix='rkmm_stage1_', dir=temporary_dir) as temporary:
         work = Path(temporary)
         progress(5, 'Проверка и преобразование аудиодорожки')
         with observe('audio', stage='prepare', device='cpu'):
-            if execution:
-                audio, duration = execution.pcm(
-                    lambda: prepare_audio(source, work, max_duration=execution.job.duration_limit, runner=execution.run))
-            else:
-                audio, duration = prepare_audio(source, work)
+            audio, duration = execution.pcm(prepare) if execution else prepare()
         measurement.audio(duration)
         progress(15, 'Акустическая диаризация Community-1')
         diar = model_stage('diarization', {'regular', 'exclusive', 'device'})
-        progress(50, 'Распознавание русской речи faster-whisper')
+        progress(50, 'Распознавание речи faster-whisper')
         transcription = model_stage('transcription', {'segments', 'language', 'device', 'compute_type'})
         progress(85, 'Сопоставление слов и говорящих')
 
@@ -139,6 +158,11 @@ def _process_recording(source, settings, progress, source_name, measurement, out
                  'warnings': warnings, 'manual_edits': False,
                  'processing_artifacts': archive.name if temporary_dir else str(archive),
                  'alignment_revision': ALIGNMENT_REVISION, **details})
+            if settings.enhanced:
+                dialogue.metadata["enhancement"] = {
+                    "revision": 1, "noise_reduction": settings.noise_reduction,
+                    "normalize_volume": settings.normalize_volume, "remove_hum": settings.remove_hum,
+                    "sample_rate": 16000, "channels": 1, "sha256": checksum(audio)}
             dialogue.metadata['versions'] = {}
             for name in ('pyannote.audio', 'torch', 'torchaudio', 'faster-whisper', 'ctranslate2', 'av'):
                 try:

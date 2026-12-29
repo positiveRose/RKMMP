@@ -1,4 +1,5 @@
 """Durable audio admission, owner authorization and fenced transitions in SQLite."""
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 import json
@@ -177,14 +178,20 @@ class AudioQueue:
                             (owner, now - 60)).fetchone()[0]
         # An upload holds its source allowance while writing outside the SQLite lock.
         # Its workspace is reserved once, when the job becomes visible.
-        self._upload_table(db)
-        uploading, = db.execute("SELECT coalesce(sum(bytes),0) FROM audio_uploads").fetchone()
         if waiting >= self.limits.pending or owned >= self.limits.per_owner:
             raise JobRejected("queue_full")
         if recent >= self.limits.per_minute:
             raise JobRejected("rate_limit")
-        reserved = db.execute("SELECT coalesce(sum(reserve),0) FROM audio_jobs WHERE status IN "
-                              "('queued','running','retry_wait')").fetchone()[0]
+        self._space_for(db, reserve)
+
+    def _space_for(self, db, reserve):
+        self._upload_table(db)
+        uploading, = db.execute("SELECT coalesce(sum(bytes),0) FROM audio_uploads").fetchone()
+        reserved, = db.execute("SELECT coalesce(sum(reserve),0) FROM audio_jobs WHERE status IN "
+                              "('queued','running','retry_wait')").fetchone()
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='local_previews'").fetchone():
+            preview, = db.execute("SELECT coalesce(sum(bytes),0) FROM local_previews").fetchone()
+            reserved += preview
         self.check_storage(reserved + uploading + reserve)
 
     def disk_free(self):
@@ -198,6 +205,22 @@ class AudioQueue:
                         available=lambda path: self.disk_free() if path == root else shutil.disk_usage(path).free)
         except SpaceError:
             raise JobRejected("disk") from None
+
+    @contextmanager
+    def scratch(self, identity, size):
+        """Reserve preview disk space against concurrent upload and job admission."""
+        key = uuid4().hex
+        with self.accounts.connection(write=True) as db:
+            owner = self.accounts._principal(db, identity).id
+            db.execute("CREATE TABLE IF NOT EXISTS local_previews (id TEXT PRIMARY KEY, owner TEXT NOT NULL,"
+                       " bytes INTEGER NOT NULL CHECK(bytes>0))")
+            self._space_for(db, size)
+            db.execute("INSERT INTO local_previews VALUES (?,?,?)", (key, owner, size))
+        try:
+            yield key
+        finally:
+            with self.accounts.connection(write=True) as db:
+                db.execute("DELETE FROM local_previews WHERE id=? AND owner=?", (key, owner))
 
     def submit(self, identity, name, payload, settings, request=None, *, correlation_id=None):
         if not 0 < len(payload) <= self.limits.upload_mib * 1024**2:
@@ -217,6 +240,9 @@ class AudioQueue:
         # and a uniquely named pending file, never a published partial job.
         job = correlation_id if isinstance(correlation_id, str) and ID.fullmatch(correlation_id) else uuid4().hex
         reserved = self.limits.workspace_bytes
+        if settings.enhanced:
+            # Decoded and filtered PCM coexist during preparation. Retries may retain checkpoints.
+            reserved += (self.limits.duration * 32000 + 4096) * self.limits.attempts
         rejection = None
         with self.accounts.connection(write=True) as db:
             self.check_schema(db)

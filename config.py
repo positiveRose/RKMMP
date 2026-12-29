@@ -43,7 +43,18 @@ class Settings:
     min_speaker_coverage: float = 0.5
     diarization_model: str = 'pyannote/speaker-diarization-community-1'
 
+    noise_reduction: int = 0
+    normalize_volume: bool = False
+    remove_hum: bool = False
+
+    @property
+    def enhanced(self):
+        return bool(self.noise_reduction or self.normalize_volume or self.remove_hum)
+
     def __post_init__(self):
+        if (type(self.noise_reduction) is not int or self.noise_reduction not in (0, 6, 12, 18)
+                or type(self.normalize_volume) is not bool or type(self.remove_hum) is not bool):
+            raise ValueError("Недопустимые параметры обработки звука.")
         if self.device not in {'auto', 'cpu', 'cuda'}:
             raise ValueError('Устройство: auto, cpu или cuda.')
         if self.num_speakers is not None and (type(self.num_speakers) is not int or self.num_speakers < 1):
@@ -56,4 +67,9 @@ class Settings:
             raise ValueError('Допустима Community-1 или локальная папка модели.')
 
     def to_dict(self):
-        return asdict(self)
+        data = asdict(self)
+        # Keep the original job identity and checkpoint format when processing is off.
+        if not self.enhanced:
+            for name in ("noise_reduction", "normalize_volume", "remove_hum"):
+                del data[name]
+        return data

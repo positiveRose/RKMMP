@@ -9,7 +9,9 @@ from time import monotonic
 from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, RedirectResponse, Response
 
-from src.access import ID
+from src.access import ID, private_path
+from src.audio_checkpoint import checksum
+from src.local_preview import Downloads
 from src.audio_processor import SUPPORTED
 
 DEFAULT_PORT = 8510
@@ -42,6 +44,7 @@ class LocalSession:
         self.store = store
         self.app = app
         self.lock = Lock()
+        self.downloads = Downloads()
         self.ticket = ""
         self.sessions = {}
         self.deadline = 0
@@ -66,7 +69,7 @@ class LocalSession:
     def valid(self, value):
         return bool(value and self.sessions.get(value, 0) > monotonic())
 
-    def recording(self, key):
+    def recording(self, key, *, cleaned=False):
         # Only a job identifier can cross this boundary. Never resolve a browser path.
         if self.store is None or not ID.fullmatch(key):
             return Response(status_code=404)
@@ -74,6 +77,8 @@ class LocalSession:
             self.store.renew()
             data = self.store.audio.result(key)
             source = self.store.recording(key, data)
+            if source and cleaned:
+                source = self.cleaned(key, data)
             if source is None or source.suffix not in SUPPORTED:
                 return Response(status_code=404)
             mime = {".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".mp4": "video/mp4"}
@@ -82,6 +87,44 @@ class LocalSession:
                                          "Cross-Origin-Resource-Policy": "same-origin"})
         except (OSError, ValueError, RuntimeError, sqlite3.Error, KeyError, TypeError):
             return Response(status_code=404)
+
+    def cleaned(self, key, dialogue):
+        import json
+        details = dialogue.metadata.get("enhancement")
+        if not details or details["revision"] != 1:
+            return None
+        job = self.store.job(key, dialogue)
+        queue = self.store.audio.queue
+        with self.store.access.accounts.connection() as db:
+            row = db.execute("SELECT generation,digest FROM audio_checkpoints WHERE job=? AND stage='prepare'",
+                             (job.id,)).fetchone()
+        if row is None:
+            return None
+        generation, digest = row
+        folder = queue.attempt_root(job, generation)
+        meta = private_path(folder / "prepare.json")
+        raw = meta.read_bytes()
+        from hashlib import sha256
+        if sha256(raw).hexdigest() != digest:
+            return None
+        checkpoint = json.loads(raw)
+        context = checkpoint["context"]
+        if (context["owner"] != job.owner or context["input"] != job.digest or context["job"] != job.id
+                or context["settings"] != job.settings or context["enhancement_revision"] != details["revision"]
+                or checkpoint["value"]["digest"] != details["sha256"]):
+            return None
+        path = private_path(folder / "prepared.wav")
+        if path.stat().st_size > job.duration_limit * 32000 + 4096 or checksum(path) != details["sha256"]:
+            return None
+        return path
+
+    def media_sender(self, session, send):
+        async def checked(message):
+            if not self.valid(session):
+                # Stop the transfer instead of returning a truncated successful response.
+                raise ConnectionAbortedError("Local session expired")
+            await send(message)
+        return checked
 
     async def __call__(self, scope, receive, send):
         if scope["type"] == "lifespan":
@@ -116,10 +159,16 @@ class LocalSession:
                     response.set_cookie(COOKIE, session, httponly=True, samesite="strict")
         elif allowed and self.valid(request.cookies.get(COOKIE)) and request.url.path != "/_local/start":
             page = request.url.path.strip("/")
-            if request.url.path.startswith("/_local/recording/"):
+            if request.url.path.startswith(("/_local/recording/", "/_local/cleaned/")):
                 if request.method in ("GET", "HEAD") and not request.url.query:
-                    key = request.url.path.removeprefix("/_local/recording/")
-                    response = await run_in_threadpool(self.recording, key)
+                    _, _, kind, key = request.url.path.split("/", 3)
+                    response = await run_in_threadpool(self.recording, key, cleaned=kind == "cleaned")
+                    if not self.valid(request.cookies.get(COOKIE)):
+                        response = Response(status_code=403)
+            elif request.url.path.startswith("/_local/download/"):
+                if request.method == "GET" and not request.url.query and "range" not in request.headers:
+                    key = request.url.path.removeprefix("/_local/download/")
+                    return await self.downloads.send(self, request.cookies.get(COOKIE), key, scope, receive, send)
             elif request.method == "GET" and page in {"audio", "transcripts", "documents", "questions",
                                                     "history", "monitoring", "settings"}:
                 response = RedirectResponse("/?page=" + page)
@@ -139,4 +188,6 @@ class LocalSession:
                                            "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'",
                 "Referrer-Policy": "no-referrer"})
         response.headers["Cache-Control"] = "no-store"
+        if isinstance(response, FileResponse):
+            send = self.media_sender(request.cookies.get(COOKIE), send)
         await response(scope, receive, send)

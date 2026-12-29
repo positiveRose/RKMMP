@@ -48,6 +48,7 @@ class LocalStore:
                 raise Denied("configuration")
         self.subject = subject
         self.lock = RLock()
+        self._version_cache = {}
         self.access = Access(accounts, Identity(ISSUER, subject, time(), time() + 86400))
         self.audio = AudioWorkspace(self.access)
         self.audio.queue.initialize()
@@ -126,7 +127,15 @@ class LocalStore:
             folder = self.audio.queue.attempt_root(job, generation)
             meta = private_path(folder / "prepare.json")
             pcm = private_path(folder / "prepared.wav")
-            if checksum(meta) != expected or checksum(pcm) != json.loads(meta.read_bytes())["value"]["digest"]:
+            if checksum(meta) != expected:
+                raise ValueError("Запись повреждена")
+            value = json.loads(meta.read_bytes())["value"]
+            if dialogue.metadata.get("enhancement"):
+                pcm = private_path(folder / "original.wav")
+                digest = value["original_digest"]
+            else:
+                digest = value["digest"]
+            if checksum(pcm) != digest:
                 raise ValueError("Запись повреждена")
             return pcm
         return source
