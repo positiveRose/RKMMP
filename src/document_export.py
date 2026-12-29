@@ -33,13 +33,24 @@ def plain_text(dialogue):
     return '\n'.join(lines)
 
 
-def export_documents(dialogue: Dialogue, output_dir: Path, *, max_bytes=None):
+def docx_paragraphs(text):
+    # XML disallows some control characters found in user edits and filenames.
+    return [re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f]', '', line) for line in text.splitlines()]
+
+
+def export_documents(dialogue: Dialogue, output_dir: Path, *, max_bytes=None, revision_id=None):
     from docx import Document
     # Revalidate edited data before writing.
     Dialogue.from_dict(dialogue.to_dict())
     output_dir.mkdir(parents=True, exist_ok=True)
     safe = re.sub(r'[^\w.-]+', '_', Path(dialogue.source).stem, flags=re.UNICODE)[:70].lstrip(".") or 'recording'
-    folder = output_dir / f'{safe}_{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex}'
+    if revision_id is not None:
+        if not re.fullmatch(r"[a-f0-9]{32}", revision_id):
+            raise ValueError("Invalid revision identifier")
+        folder = output_dir / f"{safe}_{datetime.now():%Y%m%d_%H%M%S}_{revision_id}"
+    else:
+        folder = output_dir / f'{safe}_{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex}'
+
     text = plain_text(dialogue)
     staged = folder.with_name(f'.{folder.name}.pending')
     staged.mkdir(exist_ok=False)
@@ -48,11 +59,10 @@ def export_documents(dialogue: Dialogue, output_dir: Path, *, max_bytes=None):
         paths['txt'].write_text(text, encoding='utf-8')
         paths['json'].write_text(json.dumps(dialogue.to_dict(), ensure_ascii=False, indent=2, allow_nan=False), encoding='utf-8')
         document = Document()
-        document.add_heading(re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f]', '', f'Расшифровка: {dialogue.source}'), 0)
-        for line in text.splitlines()[1:]:
-            p = document.add_paragraph()
-            # XML disallows some control characters found in user edits/filenames.
-            p.add_run(re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f]', '', line))
+        paragraphs = docx_paragraphs(text)
+        document.add_heading(paragraphs[0], 0)
+        for line in paragraphs[1:]:
+            document.add_paragraph().add_run(line)
         document.save(paths['docx'])
         if max_bytes is not None and any(path.stat().st_size > max_bytes for path in paths.values()):
             raise ValueError("Export exceeds the web delivery limit")

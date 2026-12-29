@@ -72,7 +72,7 @@ def assemble(name, raw, rows, document_id=None, source=None, metadata=None):
                     "\n".join(text_parts), tuple(blocks), source, (), metadata or {})
 
 
-def _docx_text(raw):
+def docx_text(raw):
     from docx import Document as WordDocument
     from docx.table import Table
     from docx.text.paragraph import Paragraph
@@ -157,7 +157,7 @@ def load_document(name, raw, document_id=None):
             document = _dialogue(name, raw, document_id)
         elif suffix in (".txt", ".docx"):
             lines = (raw.decode("utf-8-sig").split("\n") if suffix == ".txt"
-                     else _docx_text(raw))
+                     else docx_text(raw))
             document = assemble(name, raw, ((line, {"id": f"paragraph:{i}"})
                                             for i, line in enumerate(lines)), document_id)
         else:

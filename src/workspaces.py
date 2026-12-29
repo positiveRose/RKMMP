@@ -12,11 +12,11 @@ from src.access import ID, Denied, forbid, private_path, private_sqlite
 from src.audio_jobs import AudioQueue, JobRejected
 from src.audio_checkpoint import artifact_files, MAX_SESSION_EXPORT
 from src.audio_processor import SUPPORTED
-from src.document_export import export_documents
+from src.document_export import docx_paragraphs, export_documents, plain_text
 from src.models import Dialogue
 from src.observability import observe_retrieval
 from src.pipeline import process_recording
-from src.rag.documents import load_document, safe_name
+from src.rag.documents import docx_text, load_document, safe_name
 from src.rag.search import BM25, ChunkConfig, Dense, Hybrid, SearchFilter, split_document
 from src.rag.store import Store
 
@@ -208,9 +208,25 @@ class AudioWorkspace:
     def result(self, reference):
         return Dialogue.from_dict(json.loads(self.read(reference, "json").decode("utf-8")))
 
-    def save(self, reference, dialogue):
+    def save(self, reference, dialogue, *, revision_id=None):
         self._file(reference, "json")
-        return self._reference(export_documents(dialogue, self._folder("results"), max_bytes=MAX_SESSION_EXPORT))
+        if revision_id is not None:
+            saved = next((name for name in self._manual_results() if name.endswith("_" + revision_id)), None)
+            if saved is not None:
+                from zipfile import BadZipFile
+                text = plain_text(dialogue)
+                try:
+                    valid = (self.result(saved).to_dict() == dialogue.to_dict()
+                             and self.read(saved, "txt") == text.replace("\n", os.linesep).encode()
+                             and docx_text(self.read(saved, "docx")) == docx_paragraphs(text))
+                except (BadZipFile, KeyError, ValueError, OSError):
+                    valid = False
+                if not valid:
+                    raise ValueError("Сохранённая версия повреждена")
+                return saved
+        paths = export_documents(dialogue, self._folder("results"), max_bytes=MAX_SESSION_EXPORT,
+                                 revision_id=revision_id)
+        return self._reference(paths)
 
     def read(self, reference, extension):
         with self._file(reference, extension).open("rb") as handle:

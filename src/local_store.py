@@ -3,6 +3,7 @@ from dataclasses import asdict, dataclass
 from contextlib import closing, contextmanager
 from threading import RLock
 import json
+from hashlib import sha256
 import sqlite3
 from time import time
 
@@ -139,7 +140,11 @@ class LocalStore:
             db.execute("BEGIN IMMEDIATE")
             if db.execute("SELECT rev FROM drafts WHERE ref=?", (ref,)).fetchone() != (rev,):
                 raise ValueError("Черновик изменён в другой вкладке")
-            saved = self.audio.save(ref, dialogue)
+            # A completed file rename can survive a failed SQLite commit.
+            # A retry of the same draft must reuse the export rather than publish it twice.
+            identifier = sha256(json.dumps([ref, rev, dialogue.to_dict()], sort_keys=True,
+                                          allow_nan=False).encode()).hexdigest()[:32]
+            saved = self.audio.save(ref, dialogue, revision_id=identifier)
             # A cleared draft keeps its revision so stale clients cannot reuse it.
             db.execute("UPDATE drafts SET rev=rev+1,data='{}' WHERE ref=?", (ref,))
             return saved

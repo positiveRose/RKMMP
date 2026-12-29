@@ -368,3 +368,57 @@ def test_local_generation_rejects_revoked_access_without_document_changes(local,
     with pytest.raises(Denied):
         search(local.rag, "Решение", "BM25", 5, (None,) * 5, False, None, True, "local", 8080, True)
     assert calls[-1] == revoke
+
+
+@pytest.mark.parametrize("damage", [None, "txt", "docx"])
+def test_publish_failure_retains_draft_and_retry_does_not_duplicate(local, monkeypatch, damage):
+    from contextlib import contextmanager
+    import sqlite3
+
+    dialogue = Dialogue("пример.wav", "ru", 2, "test", {"A": "A"}, [AlignedSegment(0, 1, "A", "Исходный")])
+    ref = export_documents(dialogue, local.access.directory() / "results")["json"].parent.name
+    draft = {"0": {"text": "Исправлено"}}
+    rev = local.save_draft(ref, 0, draft)
+    dialogue.segments[0].text = "Исправлено"
+    db = local._draft_db
+
+    @contextmanager
+    def fail_commit():
+        with db() as connection:
+            yield connection
+            raise sqlite3.OperationalError("disk is full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(local, "_draft_db", fail_commit)
+        with pytest.raises(sqlite3.OperationalError):
+            local.publish(ref, dialogue, rev)
+    assert local.draft(ref) == (rev, draft)
+    if damage:
+        result = next(name for name in local.audio.completed() if name != ref)
+        (local.access.directory() / "results" / result / ("transcript." + damage)).write_bytes(b"truncated")
+        with pytest.raises(ValueError):
+            local.publish(ref, dialogue, rev)
+        assert local.draft(ref) == (rev, draft)
+        assert local.audio.result_count() == 2
+        return
+    saved = local.publish(ref, dialogue, rev)
+    assert local.audio.result(saved).segments[0].text == "Исправлено"
+    assert local.draft(ref) == (rev + 1, {})
+    assert local.audio.result_count() == 2
+
+
+def test_publish_failure_before_export_preserves_original(local, monkeypatch):
+    dialogue = Dialogue("пример.wav", "ru", 2, "test", {"A": "A"}, [AlignedSegment(0, 1, "A", "Исходный")])
+    ref = export_documents(dialogue, local.access.directory() / "results")["json"].parent.name
+    draft = {"0": {"text": "Исправлено"}}
+    rev = local.save_draft(ref, 0, draft)
+
+    def fail(*args, **kwargs):
+        raise OSError("disk is full")
+
+    monkeypatch.setattr("docx.document.Document.save", fail)
+    with pytest.raises(OSError):
+        local.publish(ref, dialogue, rev)
+    assert local.draft(ref) == (rev, draft)
+    assert local.audio.result_count() == 1
+    assert local.audio.result(ref).segments[0].text == "Исходный"
