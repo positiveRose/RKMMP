@@ -370,7 +370,7 @@ def test_local_generation_rejects_revoked_access_without_document_changes(local,
     assert calls[-1] == revoke
 
 
-@pytest.mark.parametrize("damage", [None, "txt", "docx"])
+@pytest.mark.parametrize("damage", [None, "txt", "docx", "docx.sha256", "legacy", "large"])
 def test_publish_failure_retains_draft_and_retry_does_not_duplicate(local, monkeypatch, damage):
     from contextlib import contextmanager
     import sqlite3
@@ -393,8 +393,13 @@ def test_publish_failure_retains_draft_and_retry_does_not_duplicate(local, monke
         with pytest.raises(sqlite3.OperationalError):
             local.publish(ref, dialogue, rev)
     assert local.draft(ref) == (rev, draft)
-    if damage:
-        result = next(name for name in local.audio.completed() if name != ref)
+    result = next(name for name in local.audio.completed() if name != ref)
+    if damage == "legacy":
+        (local.access.directory() / "results" / result / "transcript.docx.sha256").unlink()
+    elif damage == "large":
+        # Model a tight import limit without allocating multi-megabyte fixtures.
+        monkeypatch.setattr("src.rag.documents.MAX_EXPANDED", 1)
+    elif damage:
         (local.access.directory() / "results" / result / ("transcript." + damage)).write_bytes(b"truncated")
         with pytest.raises(ValueError):
             local.publish(ref, dialogue, rev)

@@ -1,4 +1,5 @@
 from datetime import datetime
+from hashlib import file_digest
 from pathlib import Path
 import json
 import re
@@ -55,6 +56,7 @@ def export_documents(dialogue: Dialogue, output_dir: Path, *, max_bytes=None, re
     staged = folder.with_name(f'.{folder.name}.pending')
     staged.mkdir(exist_ok=False)
     paths = {ext: staged / f'transcript.{ext}' for ext in ('docx', 'txt', 'json')}
+    digest_path = staged / "transcript.docx.sha256"
     try:
         paths['txt'].write_text(text, encoding='utf-8')
         paths['json'].write_text(json.dumps(dialogue.to_dict(), ensure_ascii=False, indent=2, allow_nan=False), encoding='utf-8')
@@ -66,8 +68,14 @@ def export_documents(dialogue: Dialogue, output_dir: Path, *, max_bytes=None, re
         document.save(paths['docx'])
         if max_bytes is not None and any(path.stat().st_size > max_bytes for path in paths.values()):
             raise ValueError("Export exceeds the web delivery limit")
+        if revision_id is not None:
+            # A local retry can verify the exact exported bytes without parsing
+            # a large archive as an imported knowledge-base document.
+            with paths["docx"].open("rb") as stream:
+                digest_path.write_text(file_digest(stream, "sha256").hexdigest(), encoding="ascii")
         staged.rename(folder)
     except BaseException:
+        digest_path.unlink(missing_ok=True)
         for path in paths.values():
             path.unlink(missing_ok=True)
         staged.rmdir()

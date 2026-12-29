@@ -1,6 +1,7 @@
 """Owner-scoped web application storage. CLI and research entry points use their own paths."""
 from contextlib import contextmanager
 from heapq import nlargest
+from hashlib import sha256
 from dataclasses import replace
 import os
 import json
@@ -216,9 +217,16 @@ class AudioWorkspace:
                 from zipfile import BadZipFile
                 text = plain_text(dialogue)
                 try:
-                    valid = (self.result(saved).to_dict() == dialogue.to_dict()
-                             and self.read(saved, "txt") == text.replace("\n", os.linesep).encode()
-                             and docx_text(self.read(saved, "docx")) == docx_paragraphs(text))
+                    digest = private_path(self._file(saved, "docx").with_suffix(".docx.sha256"))
+                    docx = self.read(saved, "docx")
+                    if digest.exists():
+                        with digest.open("rb") as stream:
+                            valid_docx = stream.read(65) == sha256(docx).hexdigest().encode("ascii")
+                    else:
+                        # Versions created before the checksum was introduced.
+                        valid_docx = docx_text(docx) == docx_paragraphs(text)
+                    valid = (valid_docx and self.result(saved).to_dict() == dialogue.to_dict()
+                             and self.read(saved, "txt") == text.replace("\n", os.linesep).encode())
                 except (BadZipFile, KeyError, ValueError, OSError):
                     valid = False
                 if not valid:
