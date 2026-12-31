@@ -44,7 +44,7 @@ CSS = """
 [data-testid="stText"] {white-space:pre-wrap; overflow-wrap:anywhere}
 h1,h2,h3 {letter-spacing:-.035em; overflow-wrap:anywhere}
 [data-testid="stButton"] button {min-height:2.6rem; border-radius:.65rem}
-@media (min-height: 640px) {
+@media (min-height: 480px) {
   [data-testid="stLayoutWrapper"]:has(> .st-key-recording_player) {
     position: sticky; top: 3.75rem; z-index: 3; background: var(--background-color);
     max-height: 32vh; overflow-y: auto;

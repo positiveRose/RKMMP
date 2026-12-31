@@ -130,6 +130,12 @@ edit(ui, ref, store.audio.result(ref), True, position=1.275)
 
     app.run()
     assert not app.exception
+    assert app.button(key="edit_0").label == "Изменить"
+    assert app.button(key="check_0").label == "Проверить"
+    app.button(key="check_0").click().run()
+    assert app.button(key="check_0").label == "Снять"
+    app.button(key="check_0").click().run()
+    assert app.button(key="check_0").label == "Проверить"
     app.button(key="edit_0").click().run()
     assert app.button(key="edit_1").disabled
     app.text_area[0].set_value("Новая фраза три четыре").run()

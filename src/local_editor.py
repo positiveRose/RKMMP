@@ -613,7 +613,7 @@ def _display(ui, ref, data, draft, rows, playable, position):
     for i in shown:
         row = rows[i]
         voice = row["speaker"]
-        clock, content, controls = st.columns([2.5, 6.5, 1], vertical_alignment="top")
+        clock, content, controls = st.columns([2.5, 5.5, 2], vertical_alignment="top")
         label = timestamp(row["start"]) + " – " + timestamp(row["end"])
         if playable:
             if clock.button(label, key=f"seek_{i}", help="Перейти к фрагменту", type="tertiary"):
@@ -632,11 +632,11 @@ def _display(ui, ref, data, draft, rows, playable, position):
             clock.caption("Проверено")
         content.text(row["text"])
         change_col, check_col = controls.columns(2, gap=None)
-        if change_col.button("✎", key=f"edit_{i}", help="Изменить реплику", type="tertiary",
+        if change_col.button("Изменить", key=f"edit_{i}", help="Изменить реплику", type="tertiary",
                              disabled=editing is not None):
             ui.state[base + "_editing"] = i
             st.rerun()
-        if check_col.button("✓", key=f"check_{i}", type="tertiary", disabled=draft.failed,
+        if check_col.button("Снять" if i in checked else "Проверить", key=f"check_{i}", type="tertiary", disabled=draft.failed,
                            help="Снять отметку" if i in checked else "Отметить проверенной"):
             _review(ui, ref, data, draft, i)
         if editing == i:
@@ -661,12 +661,18 @@ def edit(ui, ref, data, playable, *, position=None):
         [data-testid="stColumn"]:has([class*="st-key-edit_"]) [data-testid="stColumn"] {min-width: 0}
         [data-testid="stColumn"]:has([class*="st-key-edit_"]) [data-testid="stHorizontalBlock"] {flex-wrap: nowrap}
         [data-testid="stColumn"]:has([class*="st-key-edit_"]) button {padding-inline: .25rem; min-width: 1.8rem}
+        [data-testid="stColumn"]:has([class*="st-key-edit_"]) button p {font-size: .85rem; white-space: normal}
+        @media (max-width: 1100px) {
+           [data-testid="stColumn"]:has([class*="st-key-edit_"]) [data-testid="stHorizontalBlock"] {
+               flex-direction: column; gap: .25rem
+           }
+        }
         @media (max-width: 650px) {
            [data-testid="stHorizontalBlock"]:has([class*="st-key-edit_"]) {flex-wrap: wrap}
-           [data-testid="stHorizontalBlock"]:has([class*="st-key-edit_"]) > [data-testid="stColumn"] {
+           [data-testid="stHorizontalBlock"]:has([data-testid="stHorizontalBlock"] [class*="st-key-edit_"]) > [data-testid="stColumn"] {
                min-width: 100%; max-width: 100%; flex-basis: 100%
            }
-           [data-testid="stColumn"]:has([class*="st-key-edit_"]) [data-testid="stHorizontalBlock"] {width: 7rem}
+           [data-testid="stColumn"]:has([class*="st-key-edit_"]) [data-testid="stHorizontalBlock"] {width: 12rem; max-width: 100%; flex-direction: row}
            [data-testid="stColumn"]:has([class*="st-key-seek_"]) [data-testid="stVerticalBlock"] {gap: .15rem}
         }
         [data-testid="stText"] {max-width: 86ch; overflow-wrap: anywhere}
