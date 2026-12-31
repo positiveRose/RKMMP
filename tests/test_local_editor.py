@@ -131,6 +131,7 @@ edit(ui, ref, store.audio.result(ref), True, position=1.275)
     app.run()
     assert not app.exception
     app.button(key="edit_0").click().run()
+    assert app.button(key="edit_1").disabled
     app.text_area[0].set_value("Новая фраза три четыре").run()
     assert store.draft(ref)[1]["0"]["text"] == "Новая фраза три четыре"
     assert next(b for b in app.button if b.label == "Сохранить новую версию").disabled
@@ -211,6 +212,24 @@ def test_versions_appear_immediately_and_are_grouped_by_job(dialogue, workspace)
     assert "Версия 1" in labels[first] and "Версия 1" in labels[second]
     assert "Версия 2" in labels[modified]
     assert labels[first] != labels[second]
+    from streamlit.testing.v1 import AppTest
+
+    app = AppTest.from_string("""
+from types import SimpleNamespace
+import streamlit as st
+from src.local_editor import edit
+store, ref = st.session_state.store, st.session_state.ref
+edit(SimpleNamespace(state=st.session_state, store=store, audio=store.audio),
+     ref, store.audio.result(ref), True)
+""")
+    app.session_state.store = store
+    app.session_state.ref = first
+    app.run()
+    app.button(key="edit_0").click().run()
+    assert not app.exception
+    assert next(b for b in app.button if b.label == "Подтвердить восстановление").disabled
+    assert next(b for b in app.button if b.label == "Открыть эту версию").disabled
+    assert store.draft(first) == (rev + 1, {})
     reopened = LocalStore(store.root, store.subject)
     assert version_labels(reopened, [modified]) == {modified: labels[modified]}
     assert store.job(modified, store.audio.result(modified)).id == first

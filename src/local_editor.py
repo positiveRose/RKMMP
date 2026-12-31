@@ -282,13 +282,15 @@ def _version_panel(ui, ref, data, draft):
         if ui.store.job(target, other) != job:
             raise ValueError("Разные записи")
         open_version, restore = st.columns(2)
-        if open_version.button("Открыть эту версию"):
+        editing = ui.state.get("draft_" + ref + "_editing") is not None
+        if open_version.button("Открыть эту версию", disabled=editing):
             ui.state.pop("selected_version", None)
             ui.state.selected_ref = target
             seek(ui, 0)
-        with restore.popover("Восстановить как новую", disabled=bool(draft.changes) or draft.failed):
+        blocked = editing or bool(draft.changes) or draft.failed
+        with restore.popover("Восстановить как новую", disabled=blocked):
             st.caption("Обе сохранённые версии останутся в библиотеке.")
-            if st.button("Подтвердить восстановление", disabled=bool(draft.changes) or draft.failed):
+            if st.button("Подтвердить восстановление", disabled=blocked) and not blocked:
                 restored = {"layout": [asdict(s) for s in other.segments], "names": other.speakers,
                             "origins": _origins(other, {}), "checked": _checked(other, {}),
                             "intervals": other.metadata.get("local_checked_intervals", []),
@@ -337,6 +339,8 @@ def _summary(data, index):
 
 
 def _save(ui, ref, data, draft):
+    if ui.state.get("draft_" + ref + "_editing") is not None:
+        raise ValueError("Завершите редактирование перед сохранением")
     dialogue = materialize(data, draft.changes)
     with observe("manual_export"):
         saved = ui.store.publish(ref, dialogue, draft.rev)
@@ -628,7 +632,8 @@ def _display(ui, ref, data, draft, rows, playable, position):
             clock.caption("Проверено")
         content.text(row["text"])
         change_col, check_col = controls.columns(2, gap=None)
-        if change_col.button("✎", key=f"edit_{i}", help="Изменить реплику", type="tertiary"):
+        if change_col.button("✎", key=f"edit_{i}", help="Изменить реплику", type="tertiary",
+                             disabled=editing is not None):
             ui.state[base + "_editing"] = i
             st.rerun()
         if check_col.button("✓", key=f"check_{i}", type="tertiary", disabled=draft.failed,
