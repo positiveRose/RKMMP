@@ -6,6 +6,7 @@ from src.child_environment import child_environment
 import uuid
 
 SUPPORTED = {'.wav', '.mp3', '.m4a', '.flac', '.mp4', '.mkv'}
+MEDIA_TIMELINE_REVISION = 1
 
 
 def ffmpeg_path():

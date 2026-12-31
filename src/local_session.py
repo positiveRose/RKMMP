@@ -210,28 +210,17 @@ class LocalSession:
         return result
 
     def cleaned(self, key, dialogue):
-        import json
         details = dialogue.metadata.get("enhancement")
         if not details or details["revision"] != 1:
             return None
         job = self.store.job(key, dialogue)
         queue = self.store.audio.queue
-        with self.store.access.accounts.connection() as db:
-            row = db.execute("SELECT generation,digest FROM audio_checkpoints WHERE job=? AND stage='prepare'",
-                             (job.id,)).fetchone()
-        if row is None:
+        prepared = self.store.prepared_checkpoint(job)
+        if prepared is None:
             return None
-        generation, digest = row
-        folder = queue.attempt_root(job, generation)
-        meta = private_path(folder / "prepare.json")
-        raw = meta.read_bytes()
-        from hashlib import sha256
-        if sha256(raw).hexdigest() != digest:
-            return None
-        checkpoint = json.loads(raw)
+        folder, checkpoint = prepared
         context = checkpoint["context"]
-        if (context["owner"] != job.owner or context["input"] != job.digest or context["job"] != job.id
-                or context["settings"] != job.settings or context["enhancement_revision"] != details["revision"]
+        if (context["enhancement_revision"] != details["revision"]
                 or checkpoint["value"]["digest"] != details["sha256"]):
             return None
         path = private_path(folder / "prepared.wav")

@@ -10,7 +10,7 @@ from time import time
 from uuid import uuid4
 
 from src.access import ID, Denied, forbid, private_path
-from src.audio_processor import SUPPORTED
+from src.audio_processor import MEDIA_TIMELINE_REVISION, SUPPORTED
 from src.rag.documents import safe_name
 from src.storage_space import MIB, Requirement, SpaceError, check_space, temporary_storage
 
@@ -239,7 +239,9 @@ class AudioQueue:
             raise JobRejected("config")
         encoded = json.dumps(settings.to_dict(), sort_keys=True, ensure_ascii=False)
         digest = sha256(payload).hexdigest()
-        request = request or sha256((digest + suffix + encoded).encode()).hexdigest()
+        # A video decoded on an older timeline must not satisfy a new upload.
+        timeline = f":timeline:{MEDIA_TIMELINE_REVISION}" if suffix in (".mp4", ".mkv") else ""
+        request = request or sha256((digest + suffix + encoded + timeline).encode()).hexdigest()
         if not 1 <= len(request) <= 128:
             raise JobRejected("request")
         # Reserve source bytes before writing. A crash leaves a durable record

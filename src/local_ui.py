@@ -12,7 +12,7 @@ from src.audio_jobs import ACTIVE, JobRejected
 from src.audio_processor import SUPPORTED, ffmpeg_path
 from src.document_export import timestamp
 from src.health import queue_metrics, readiness
-from src.local_store import METHODS, MODELS, PROVIDERS, Preferences
+from src.local_store import METHODS, MODELS, PROVIDERS, Preferences, TimelineMismatch
 from src.local_diagnostics import packages, probe, resources, storage
 from src.observability import correlation, error_type, observe
 from src.rag.answers import AnswerGenerator
@@ -548,6 +548,9 @@ class Site:
                     st.json(data.to_dict()["overlaps"], expanded=False)
         try:
             source = self.store.recording(ref, data)
+        except TimelineMismatch:
+            source = None
+            st.warning("Временная шкала этой версии видео не подтверждена. Для точных переходов обработайте видео заново.")
         except ERRORS:
             source = None
         position = None

@@ -334,6 +334,53 @@ def test_old_video_checkpoint_is_not_reused(store, recording):
     assert duration == 2 and not second.reused
 
 
+@pytest.mark.parametrize("suffix", [".mp4", ".mkv"])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_video_playback_requires_matching_checkpoint_timeline(store, recording, suffix, legacy):
+    from hashlib import sha256
+    from src.document_export import export_documents
+    from src.models import Dialogue, AlignedSegment
+
+    queue = store.audio.queue
+    settings = Settings(noise_reduction=12)
+    request = None
+    if legacy:
+        encoded = json.dumps(settings.to_dict(), sort_keys=True, ensure_ascii=False)
+        request = sha256((sha256(recording.payload).hexdigest() + suffix + encoded).encode()).hexdigest()
+    key = queue.submit(store.access.identity, "video" + suffix, recording.payload, settings, request=request)
+    job = queue.claim("test")
+    execution = Execution(queue, job, Event())
+    if legacy:
+        execution.context.pop("media_timeline_revision")
+    audio = execution.root / "filtered.wav"
+    filtered = recording.payload[:-2] + b"\x01\x00"
+    original = recording.payload[:-2] + b"\x03\x00"
+    audio.write_bytes(filtered)
+    if suffix == ".mkv":
+        (execution.root / "original.wav").write_bytes(original)
+    pcm, duration = execution.pcm(lambda: (audio, 1))
+    dialogue = Dialogue(job.source_name, "ru", duration, "2026-01-01T00:00:00Z", {"A": "Иван"},
+                        [AlignedSegment(0, .5, "A", "Проверка")],
+                        metadata={"enhancement": {"revision": 1, "sha256": checksum(pcm), "noise_reduction": 12,
+                                                  "normalize_volume": False, "remove_hum": False}})
+    execution.export(lambda: export_documents(dialogue, execution.output))
+    queue.complete(job, *execution.export_reference)
+    owner, _ = client(LocalSession(None, store=store))
+    for kind in ("recording", "cleaned"):
+        response = owner.get(f"/_local/{kind}/{key}")
+        assert response.status_code == (404 if legacy else 200)
+        if not legacy:
+            expected = filtered if kind == "cleaned" else original if suffix == ".mkv" else recording.payload
+            assert response.content == expected
+            part = owner.get(f"/_local/{kind}/{key}", headers={"Range": "bytes=-2"})
+            assert part.status_code == 206 and part.content == expected[-2:]
+    current = queue.submit(store.access.identity, job.source_name, recording.payload, settings)
+    assert (current != key) == legacy
+    assert queue.submit(store.access.identity, job.source_name, recording.payload, settings) == current
+    assert store.audio.result(key).segments[0].text == "Проверка"
+    assert queue.input_file(job).read_bytes() == recording.payload
+
+
 def test_backup_checks_original_mkv_track(store, recording, tmp_path):
     from src.backup import backup, restore
 

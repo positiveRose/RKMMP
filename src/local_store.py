@@ -9,6 +9,7 @@ from time import time
 
 from src.access import Access, Accounts, Denied, ID, Identity, private_path, private_sqlite
 from src.audio_checkpoint import checksum, write_atomic
+from src.audio_processor import MEDIA_TIMELINE_REVISION
 from src.local_history import History
 from src.workspaces import AudioWorkspace, RagWorkspace
 
@@ -16,6 +17,10 @@ ISSUER = "https://local.rkmmp.invalid"
 MODELS = ("tiny", "base", "small", "medium", "large-v3", "turbo")
 METHODS = ("BM25", "Dense", "Hybrid")
 PROVIDERS = ("Поиск без генерации", "Локальная модель", "DeepSeek")
+
+
+class TimelineMismatch(ValueError):
+    """The stored video transcript cannot be synchronized with its original timeline."""
 
 
 @dataclass(frozen=True)
@@ -116,6 +121,26 @@ class LocalStore:
             raise ValueError("Запись повреждена")
         return path
 
+    def prepared_checkpoint(self, job):
+        with self.access.accounts.connection() as db:
+            row = db.execute("SELECT generation,digest FROM audio_checkpoints WHERE job=? AND stage='prepare'",
+                             (job.id,)).fetchone()
+        if row is None:
+            return None
+        generation, digest = row
+        folder = self.audio.queue.attempt_root(job, generation)
+        raw = private_path(folder / "prepare.json").read_bytes()
+        if sha256(raw).hexdigest() != digest:
+            raise ValueError("Запись повреждена")
+        checkpoint = json.loads(raw)
+        context = checkpoint["context"]
+        if (context["owner"] != job.owner or context["input"] != job.digest or context["job"] != job.id
+                or context["settings"] != job.settings or checkpoint["stage"] != "prepare"):
+            raise ValueError("Запись повреждена")
+        if job.suffix in (".mp4", ".mkv") and context.get("media_timeline_revision") != MEDIA_TIMELINE_REVISION:
+            raise TimelineMismatch("Не подтверждена временная шкала видео")
+        return folder, checkpoint
+
     def recording_info(self, ref, dialogue):
         job = self.job(ref, dialogue)
         if job is None:
@@ -125,22 +150,18 @@ class LocalStore:
             return None
         if source.stat().st_size > self.audio.queue.limits.upload_mib * 1024**2:
             raise ValueError("Запись повреждена")
-        if source.suffix == ".mkv":
+        if source.suffix in (".mp4", ".mkv"):
+            prepared = self.prepared_checkpoint(job)
+            if prepared is None:
+                raise TimelineMismatch("Не подтверждена временная шкала видео")
+            if source.suffix == ".mp4":
+                return source, job.digest
             if checksum(source) != job.digest:
                 raise ValueError("Запись повреждена")
             # Browsers may not decode Matroska. Use the verified PCM checkpoint.
-            with self.access.accounts.connection() as db:
-                rows = db.execute("SELECT generation,digest FROM audio_checkpoints WHERE job=? AND stage='prepare'",
-                                  (job.id,)).fetchall()
-            if not rows:
-                return None
-            generation, expected = rows[0]
-            folder = self.audio.queue.attempt_root(job, generation)
-            meta = private_path(folder / "prepare.json")
+            folder, checkpoint = prepared
             pcm = private_path(folder / "prepared.wav")
-            if checksum(meta) != expected:
-                raise ValueError("Запись повреждена")
-            value = json.loads(meta.read_bytes())["value"]
+            value = checkpoint["value"]
             if dialogue.metadata.get("enhancement"):
                 pcm = private_path(folder / "original.wav")
                 digest = value["original_digest"]
