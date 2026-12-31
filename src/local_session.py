@@ -77,10 +77,11 @@ class RecordingResponse(Response):
                         block = sound.read(take, dtype="float32")
                         if len(block) != take:
                             raise ValueError("Повреждена звуковая дорожка.")
-                        peak = max(peak, float(np.max(np.abs(block))))
+                        block_peak = float(np.max(np.abs(block)))
+                        if not np.isfinite(block_peak):
+                            raise ValueError("Недоступна звуковая волна.")
+                        peak = max(peak, block_peak)
                         remaining -= take
-                    if not np.isfinite(peak):
-                        raise ValueError("Недоступна звуковая волна.")
                     peaks.append(round(min(peak, 1.0), 4))
         return peaks
 

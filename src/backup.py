@@ -8,6 +8,7 @@ import sqlite3
 
 from src.access import Accounts, ID, private_path, private_root
 from src.audio_checkpoint import checksum, write_atomic
+from src.document_export import requires_manifest
 
 _VERSION = 1
 _NAMES = frozenset(("inputs","results","jobs"))
@@ -139,6 +140,10 @@ def verify(source):
             raise ValueError("Job checksum mismatch")
 
     for key in files:
+        folder, _, filename = key.rpartition("/")
+        if (filename.startswith("transcript.") and requires_manifest(folder)
+                and folder + "/transcript.sha256.json" not in files):
+            raise ValueError("Missing export checksum manifest")
         if not key.endswith(("/transcript.sha256.json", "/transcript.docx.sha256")):
             continue
         prefix = key.rsplit("/", 1)[0] + "/"

@@ -395,6 +395,10 @@ def test_publish_failure_retains_draft_and_retry_does_not_duplicate(local, monke
     assert local.draft(ref) == (rev, draft)
     result = next(name for name in local.audio.completed() if name != ref)
     if damage == "legacy":
+        # Reproduce the original layout, including the unversioned folder name.
+        folder = local.access.directory() / "results" / result
+        result = result.replace("_v2-", "_")
+        folder.rename(folder.with_name(result))
         (local.access.directory() / "results" / result / "transcript.docx.sha256").unlink()
         (local.access.directory() / "results" / result / "transcript.sha256.json").unlink()
     elif damage == "large":

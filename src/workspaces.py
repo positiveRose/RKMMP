@@ -13,7 +13,7 @@ from src.access import ID, Denied, forbid, private_path, private_sqlite
 from src.audio_jobs import AudioQueue, JobRejected
 from src.audio_checkpoint import artifact_files, MAX_SESSION_EXPORT
 from src.audio_processor import SUPPORTED
-from src.document_export import docx_paragraphs, export_documents, plain_text
+from src.document_export import docx_paragraphs, export_documents, plain_text, requires_manifest
 from src.models import Dialogue
 from src.observability import observe_retrieval
 from src.pipeline import process_recording
@@ -215,7 +215,8 @@ class AudioWorkspace:
         self._file(reference, "json")
         if revision_id is not None:
             # A damaged or missing JSON must not hide an already published revision.
-            matches = [p.name for p in self._manual_folders() if p.name.endswith("_" + revision_id)]
+            suffixes = ("_" + revision_id, "_v2-" + revision_id)
+            matches = [p.name for p in self._manual_folders() if p.name.endswith(suffixes)]
             if len(matches) > 1:
                 raise ValueError("Найдены дубликаты сохранённой версии.")
             if matches:
@@ -277,6 +278,8 @@ class AudioWorkspace:
             if not isinstance(digests, dict) or set(digests) != set(FORMATS):
                 raise ValueError("Повреждены контрольные суммы версии.")
             return self._digest(digests[extension])
+        if requires_manifest(folder.name):
+            raise ValueError("Отсутствуют контрольные суммы версии.")
         # Prior releases kept a checksum only for edited DOCX files.
         legacy = private_path(folder / "transcript.docx.sha256")
         if extension == "docx" and legacy.is_file():

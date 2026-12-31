@@ -364,3 +364,44 @@ def test_backup_rejects_preexisting_damage_in_manual_version(store, tmp_path):
     path.write_bytes(path.read_bytes().replace("Да".encode(), "Но".encode()))
     with pytest.raises(ValueError, match="checksum"):
         backup(store.access.accounts.root, tmp_path / "damaged")
+
+
+@pytest.mark.parametrize("ext", ["txt", "json"])
+@pytest.mark.parametrize("operation", ["read", "backup", "retry"])
+def test_missing_export_manifest_cannot_downgrade_new_version(store, tmp_path, ext, operation):
+    from src.backup import backup
+    from src.document_export import export_documents
+    from src.models import Dialogue, AlignedSegment
+
+    dialogue = Dialogue("a.wav", "ru", 1, "2026-01-01T00:00:00Z", {"A": "Иван"},
+                        [AlignedSegment(0, .5, "A", "Да")])
+    ref = export_documents(dialogue, store.access.directory() / "results")["json"].parent.name
+    saved = store.audio.save(ref, dialogue, revision_id="a" * 32)
+    path = store.audio._file(saved, ext)
+    (path.parent / "transcript.sha256.json").unlink()
+    path.write_bytes(path.read_bytes().replace("Да".encode(), "Но".encode()))
+    if operation == "read":
+        with pytest.raises(ValueError):
+            store.audio.read(saved, ext)
+    elif operation == "backup":
+        with pytest.raises(ValueError, match="checksum"):
+            backup(store.access.accounts.root, tmp_path / "damaged")
+    else:
+        with pytest.raises(ValueError):
+            store.audio.save(ref, dialogue, revision_id="a" * 32)
+
+
+def test_nonfinite_samples_do_not_hide_waveform_peaks(tmp_path):
+    import numpy as np
+    import soundfile as sf
+    from hashlib import sha256
+    from src.local_session import RecordingResponse
+
+    path = tmp_path / "invalid.wav"
+    samples = np.ones(1024, dtype="float32")
+    samples[0] = np.nan
+    sf.write(path, samples, 16000, subtype="FLOAT")
+    data = path.read_bytes()
+    response = RecordingResponse(path, sha256(data).hexdigest(), len(data), "audio/wav")
+    with pytest.raises(ValueError):
+        response.waveform()
