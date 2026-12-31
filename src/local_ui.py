@@ -44,6 +44,8 @@ CSS = """
 [data-testid="stText"] {white-space:pre-wrap; overflow-wrap:anywhere}
 h1,h2,h3 {letter-spacing:-.035em; overflow-wrap:anywhere}
 [data-testid="stButton"] button {min-height:2.6rem; border-radius:.65rem}
+[data-testid="stSliderThumbValue"], [data-testid="stSliderThumbValue"] p {color:inherit !important}
+[data-testid="stTab"][aria-selected="true"], [data-testid="stTab"][aria-selected="true"] p {color:inherit !important; font-weight:650}
 @media (min-height: 480px) {
   [data-testid="stLayoutWrapper"]:has(> .st-key-recording_player) {
     position: sticky; top: 3.75rem; z-index: 3; background: var(--background-color);
