@@ -308,9 +308,31 @@ export default function({ parentElement, data, setStateValue }) {
   }
   load(changed || !media ? data.start : null);
   // Filter and page changes replace the rows without changing the playback time.
+  // The editor inserts the text field below the button. On short screens
+  // the browser can focus a partially visible field without scrolling it.
+  let focusFrame;
+  function revealField(event) {
+    const field = event.target;
+    if (!field.matches('textarea')) return;
+    cancelAnimationFrame(focusFrame);
+    focusFrame = requestAnimationFrame(() => {
+      if (!field.isConnected || field !== field.ownerDocument.activeElement) return;
+      const bounds = field.getBoundingClientRect();
+      const view = editor.getBoundingClientRect();
+      const top = Math.max(view.top, (playerFrame || panel).getBoundingClientRect().bottom);
+      if (bounds.top < top || bounds.bottom > view.bottom) {
+        field.scrollIntoView({block: 'center', inline: 'nearest'});
+      }
+    });
+  }
   const observer = new MutationObserver(() => showEditor(lastActive));
-  if (editor) observer.observe(editor, {childList: true, subtree: true});
+  if (editor) {
+    observer.observe(editor, {childList: true, subtree: true});
+    editor.addEventListener('focusin', revealField);
+  }
   return () => {
+    cancelAnimationFrame(focusFrame);
+    editor?.removeEventListener('focusin', revealField);
     observer.disconnect();
     highlightedButton?.removeAttribute('aria-current');
   };
