@@ -67,16 +67,22 @@ class Principal:
     role: str
 
 
-def _private_entry(item):
+def _private_entry(item, *, sqlite_sidecar=False):
     if ":" in item.name:
         raise Denied("storage")
-    try:
-        entry = item.lstat()
-    except FileNotFoundError:
-        return
-    if (stat.S_ISLNK(entry.st_mode) or getattr(entry, "st_file_attributes", 0) & 0x400
-            or stat.S_ISREG(entry.st_mode) and entry.st_nlink != 1):
-        raise Denied("storage")
+    for attempt in range(2):
+        try:
+            entry = item.lstat()
+        except FileNotFoundError:
+            return
+        if stat.S_ISLNK(entry.st_mode) or getattr(entry, "st_file_attributes", 0) & 0x400:
+            raise Denied("storage")
+        if not stat.S_ISREG(entry.st_mode) or entry.st_nlink == 1:
+            return
+        # Windows can report zero links while SQLite removes a journal.
+        # Recheck the entire entry once, including any replacement.
+        if not sqlite_sidecar or entry.st_nlink != 0 or attempt:
+            raise Denied("storage")
 
 
 def private_path(path):
@@ -95,7 +101,7 @@ def private_sqlite(path):
     """Check the parent chain once and check each SQLite file and sidecar."""
     private_path(path.parent)
     for suffix in ("", "-journal", "-wal", "-shm"):
-        _private_entry(path.with_name(path.name + suffix))
+        _private_entry(path.with_name(path.name + suffix), sqlite_sidecar=bool(suffix))
     return path
 
 

@@ -495,3 +495,63 @@ def test_rag_writer_rechecks_owner_after_preparing_payload(subjects, monkeypatch
     assert changed
     registry.update(admin.identity, key, active=True)
     assert not workspace.documents()
+
+
+@pytest.mark.parametrize("second, allowed", [
+    ("missing", True), ("regular", True), ("zero", False),
+    ("linked", False), ("symlink", False), ("reparse", False),
+    ("permission", False),
+])
+def test_sqlite_journal_rechecks_transient_zero_links(tmp_path, monkeypatch, second, allowed):
+    import stat
+    from types import SimpleNamespace
+    from src.access import private_sqlite
+
+    db = tmp_path / "accounts.sqlite"
+    journal = db.with_name(db.name + "-journal")
+    initial = Path.lstat
+    states = iter(["zero", second])
+
+    def inspect(path):
+        if path != journal:
+            return initial(path)
+        state = next(states)
+        if state == "missing":
+            raise FileNotFoundError
+        if state == "permission":
+            raise PermissionError
+        return SimpleNamespace(
+            st_mode=stat.S_IFLNK if state == "symlink" else stat.S_IFREG,
+            st_nlink={"zero": 0, "linked": 2}.get(state, 1),
+            st_file_attributes=0x400 if state == "reparse" else 0,
+        )
+
+    monkeypatch.setattr(Path, "lstat", inspect)
+    if allowed:
+        assert private_sqlite(db) == db
+    else:
+        with pytest.raises(PermissionError if second == "permission" else Denied):
+            private_sqlite(db)
+    assert list(states) == []
+
+
+@pytest.mark.parametrize("suffix, links", [("", 0), ("-journal", 2), ("-wal", 2), ("-shm", 2)])
+def test_sqlite_rejects_unsafe_entry_without_retry(tmp_path, monkeypatch, suffix, links):
+    import stat
+    from types import SimpleNamespace
+    from src.access import private_sqlite
+
+    db = tmp_path / "accounts.sqlite"
+    initial = Path.lstat
+    calls = []
+
+    def inspect(path):
+        if path.name != db.name + suffix:
+            return initial(path)
+        calls.append(path)
+        return SimpleNamespace(st_mode=stat.S_IFREG, st_nlink=links)
+
+    monkeypatch.setattr(Path, "lstat", inspect)
+    with pytest.raises(Denied):
+        private_sqlite(db)
+    assert len(calls) == 1
