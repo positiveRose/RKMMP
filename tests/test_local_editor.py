@@ -140,15 +140,52 @@ edit(ui, ref, store.audio.result(ref), True, position=1.275)
     click("Взять время с плеера")
     click("Подтвердить разделение")
     assert len(current_segments(store, ref, store.audio.result(ref))) == 4
+    app.button(key="edit_1").click().run()
     click("Отменить")
+    assert not app.text_area
+    assert not next(b for b in app.button if b.label == "Сохранить новую версию").disabled
     assert len(current_segments(store, ref, store.audio.result(ref))) == 3
+    app.button(key="edit_1").click().run()
     click("Повторить")
+    assert not app.text_area
     assert len(current_segments(store, ref, store.audio.result(ref))) == 4
     app.button(key="edit_0").click().run()
     click("Подтвердить объединение")
     assert len(current_segments(store, ref, store.audio.result(ref))) == 3
     click("Подтвердить сброс")
     assert store.draft(ref)[1] == {}
+
+
+def test_filter_same_size_resets_page_and_prevents_nonadjacent_merge(dialogue, workspace, monkeypatch):
+    from streamlit.testing.v1 import AppTest
+
+    monkeypatch.setattr("src.local_editor.PAGE_SIZE", 2)
+    store, ref = workspace
+    dialogue.duration = 12
+    dialogue.segments = [AlignedSegment(i, i + 1, "A" if i % 2 == 0 else "B", f"Реплика {i}")
+                         for i in range(12)]
+    app = AppTest.from_string("""
+from types import SimpleNamespace
+import streamlit as st
+from src.local_editor import edit
+store, ref = st.session_state.store, st.session_state.ref
+edit(SimpleNamespace(state=st.session_state, store=store, audio=store.audio),
+     ref, st.session_state.dialogue, True)
+""")
+    app.session_state.store = store
+    app.session_state.ref = ref
+    app.session_state.dialogue = dialogue
+    app.run()
+    speaker = "draft_" + ref + "_filter"
+    app.selectbox(key=speaker).select("A").run()
+    app.number_input[0].set_value(2).run()
+    assert app.button(key="edit_4")
+    app.selectbox(key=speaker).select("B").run()
+    assert not app.exception
+    assert app.number_input[0].value == 1
+    app.button(key="edit_1").click().run()
+    assert not any(b.label == "Подтвердить объединение" for b in app.button)
+    assert store.draft(ref) == (0, {})
 
 
 def test_versions_appear_immediately_and_are_grouped_by_job(dialogue, workspace):

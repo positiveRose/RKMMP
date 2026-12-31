@@ -403,9 +403,11 @@ def _history(ui, ref, draft):
     undo, redo, discard, rename = st.columns([1, 1, 2, 3])
     if undo.button("Отменить", icon=":material/undo:", disabled=not draft.undo or draft.failed):
         draft.move(ui.store, ref)
+        ui.state.pop(base + "_editing", None)
         st.rerun()
     if redo.button("Повторить", icon=":material/redo:", disabled=not draft.redo or draft.failed):
         draft.move(ui.store, ref, redo=True)
+        ui.state.pop(base + "_editing", None)
         st.rerun()
     with discard.popover("Сбросить правки", disabled=not draft.changes or draft.failed):
         st.warning("Удалить несохранённые изменения этой версии? Сохранённая версия останется.")
@@ -595,7 +597,12 @@ def _display(ui, ref, data, draft, rows, playable, position):
         st.info("Реплик по этим условиям нет.")
         return
     locked = visible.index(editing) if editing in visible else None
-    offset = _page(len(visible), "Страница реплик", f"{base}_page_{len(visible)}", locked=locked)
+    page_key = f"{base}_page_{len(visible)}"
+    filters = (query, filter_by, uncertain)
+    if ui.state.get(base + "_filters") != filters:
+        ui.state[base + "_filters"] = filters
+        ui.state.pop(page_key, None)
+    offset = _page(len(visible), "Страница реплик", page_key, locked=locked)
     if locked is not None and len(visible) > PAGE_SIZE:
         st.info("Завершите редактирование перед переходом на другую страницу.")
     shown = visible[offset:offset + PAGE_SIZE]
@@ -639,6 +646,11 @@ def edit(ui, ref, data, playable, *, position=None):
         [class*="st-key-seek_"] button p {font-variant-numeric: tabular-nums; white-space: normal;
           overflow: visible; text-overflow: unset; font-size: .82rem}
         [class*="st-key-seek_"] button {max-width: 100%; padding-inline: 0}
+        [data-testid="stHorizontalBlock"]:has([class*="st-key-seek_"] button[aria-current="true"]) {
+          background: var(--secondary-background-color); box-shadow: inset 4px 0 var(--primary-color);
+          border-radius: .4rem;
+        }
+        [class*="st-key-seek_"] button[aria-current="true"] p {font-weight: 700}
         [data-testid="stHorizontalBlock"]:has([class*="st-key-edit_"]) {gap: .6rem}
         [data-testid="stColumn"]:has([class*="st-key-seek_"]) [data-testid="stVerticalBlock"] {gap: .1rem}
         [data-testid="stColumn"]:has([class*="st-key-edit_"]) [data-testid="stColumn"] {min-width: 0}

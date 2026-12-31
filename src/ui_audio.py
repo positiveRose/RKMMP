@@ -84,6 +84,33 @@ export default function({ parentElement, data, setStateValue }) {
   follow.disabled = !intervals.length;
   let highlighted = Number(reading.dataset.highlighted ?? -1);
   const preferred = () => Number(media.dataset.selected ?? -1);
+  // Only address the visible time buttons in this editor. No transcript text is
+  // used in selectors, and playback never sends time updates back to Python.
+  const host = parentElement.getRootNode().host || parentElement;
+  const editor = host.closest('main');
+  const playerFrame = host.closest('.st-key-recording_player')?.parentElement;
+  let highlightedButton = null;
+  let lastActive = -1;
+  function showEditor(active) {
+    if (!editor) return;
+    // Streamlit can render a hidden duplicate for the tooltip.
+    const buttons = active < 0 ? [] : editor.querySelectorAll('.st-key-seek_' + active + ' button');
+    const button = Array.from(buttons).find(item => item.getClientRects().length) || null;
+    const revealed = button && !highlightedButton;
+    if (button !== highlightedButton) {
+      highlightedButton?.removeAttribute('aria-current');
+      highlightedButton = button;
+      button?.setAttribute('aria-current', 'true');
+    }
+    if (button && (revealed || active !== lastActive) && follow.checked && !editor.querySelector('textarea')) {
+      const bounds = button.getBoundingClientRect();
+      const playerBottom = (playerFrame || panel).getBoundingClientRect().bottom;
+      if (bounds.top < playerBottom || bounds.bottom > editor.getBoundingClientRect().bottom) {
+        button.scrollIntoView({block: 'center', inline: 'nearest'});
+      }
+    }
+    lastActive = active;
+  }
   function showReading(active) {
     reading.hidden = !follow.checked || !intervals.length;
     if (reading.hidden) return;
@@ -114,7 +141,7 @@ export default function({ parentElement, data, setStateValue }) {
     const current = reading.querySelector('[data-index="' + anchor + '"]');
     if (current) reading.scrollTop = current.offsetTop - reading.clientHeight / 2 + current.clientHeight / 2;
   }
-  follow.onchange = () => { highlighted = -2; update(); };
+  follow.onchange = () => { highlighted = -2; lastActive = -1; update(); };
 
   const wave = control('wave');
   const graph = document.createElement('canvas');
@@ -169,6 +196,7 @@ export default function({ parentElement, data, setStateValue }) {
       preferred() : intervals.findIndex(([start, end]) => position >= start && position < end);
     if (active !== preferred() && media.dataset.pending === undefined) delete media.dataset.selected;
     showReading(active);
+    showEditor(active);
     drawWave();
     const previous = active >= 0 ? active - 1 : intervals.findLastIndex(([start]) => start < position);
     const next = active >= 0 ? active + 1 : intervals.findIndex(([start]) => start > position);
@@ -279,6 +307,13 @@ export default function({ parentElement, data, setStateValue }) {
     }
   }
   load(changed || !media ? data.start : null);
+  // Filter and page changes replace the rows without changing the playback time.
+  const observer = new MutationObserver(() => showEditor(lastActive));
+  if (editor) observer.observe(editor, {childList: true, subtree: true});
+  return () => {
+    observer.disconnect();
+    highlightedButton?.removeAttribute('aria-current');
+  };
 }
 """
 
@@ -303,6 +338,12 @@ _PLAYER_CSS = """
   white-space:pre-wrap; overflow-wrap:anywhere; background:transparent; cursor:pointer}
 .reading button[aria-current] {border-left-color:var(--st-primary-color);
   background:var(--st-secondary-background-color); font-weight:600}
+@media (max-width: 719px) {
+  .player {padding: .2rem 0}
+  .controls, .status {gap: .25rem; margin-top: .2rem}
+  .controls button, .controls select {font-size: .85rem; padding: .2rem .35rem}
+  .media > video {max-height: 16vh}
+}
 """
 
 
