@@ -122,6 +122,7 @@ class SearchFilter:
         if self.speaker is None and self.interval is None:
             yield from chunks
             return
+        seen = set()
         for chunk in chunks:
             for block in chunk.blocks:
                 if not self.matches_block(block):
@@ -130,6 +131,12 @@ class SearchFilter:
                 end = min(chunk.end, block.end)
                 if start >= end:
                     continue
+                # Overlapping windows can contain the same complete utterance.
+                # Keep distinct slices of long utterances and distinct document versions.
+                span = (chunk.document_id, chunk.version, block.id, start, end)
+                if span in seen:
+                    continue
+                seen.add(span)
                 identity = digest(json.dumps([chunk.id, block.id, start, end]).encode())
                 yield replace(chunk, id=identity, start=start, end=end, blocks=(block,),
                               text=chunk.text[start - chunk.start:end - chunk.start])

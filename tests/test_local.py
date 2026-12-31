@@ -117,13 +117,20 @@ def test_local_ignores_environment_and_dotenv(tmp_path):
 
 
 def test_draft_conflict_and_revisions(local):
+    from src.local_editor import materialize
+
     dialogue = Dialogue("пример.wav", "ru", 2, "test", {"A": "A"}, [AlignedSegment(0, 1, "A", "Исходный")])
     ref = export_documents(dialogue, local.access.directory() / "results")["json"].parent.name
     rev = local.save_draft(ref, 0, {"0": {"text": "Исправлено"}})
     with pytest.raises(ValueError):
         local.save_draft(ref, 0, {})
-    saved = local.publish(ref, dialogue, rev)
+    with pytest.raises(ValueError, match="не совпадает"):
+        local.publish(ref, dialogue, rev)
+    assert local.draft(ref) == (rev, {"0": {"text": "Исправлено"}})
+    assert local.audio.result_count() == 1
+    saved = local.publish(ref, materialize(dialogue, local.draft(ref)[1]), rev)
     assert local.audio.result(saved).source == dialogue.source
+    assert local.audio.result(saved).segments[0].text == "Исправлено"
     assert local.draft(ref) == (rev + 1, {})
     local.save_draft(ref, rev + 1, {"0": {"text": "Ещё одна правка"}})
     with pytest.raises(ValueError):
@@ -142,6 +149,16 @@ def test_restricted_search_preserves_offsets(local):
         chunk = hits[0].chunk
         assert chunk.text == doc.text[chunk.start:chunk.end] == "Договор подписан"
         assert chunk.blocks[0].speaker == "A" and chunk.blocks[0].start_seconds == 0
+
+
+def test_scoped_search_keeps_one_copy_of_overlapping_utterance(local):
+    rows = [AlignedSegment(i, i + 1, "A", "маркер" if i == 55 else "слово") for i in range(70)]
+    dialogue = Dialogue("пример.wav", "ru", 70, "test", {"A": "А"}, rows)
+    doc, _ = local.rag.put("пример.json", json.dumps(dialogue.to_dict()).encode())
+    for filt in (SearchFilter(doc.id, speaker="A"), SearchFilter(interval=(55, 56))):
+        _, hits = local.rag.search("маркер", "BM25", 5, filt, scoped=True)
+        assert [hit.chunk.text for hit in hits] == ["маркер"]
+        assert hits[0].chunk.blocks[0].start_seconds == 55
 
 
 def test_key_callback_cannot_fall_back_to_environment(monkeypatch):
@@ -379,7 +396,8 @@ def test_publish_failure_retains_draft_and_retry_does_not_duplicate(local, monke
     ref = export_documents(dialogue, local.access.directory() / "results")["json"].parent.name
     draft = {"0": {"text": "Исправлено"}}
     rev = local.save_draft(ref, 0, draft)
-    dialogue.segments[0].text = "Исправлено"
+    from src.local_editor import materialize
+    dialogue = materialize(dialogue, draft)
     db = local._draft_db
 
     @contextmanager
@@ -430,6 +448,8 @@ def test_publish_failure_retains_draft_and_retry_does_not_duplicate(local, monke
 
 
 def test_publish_failure_before_export_preserves_original(local, monkeypatch):
+    from src.local_editor import materialize
+
     dialogue = Dialogue("пример.wav", "ru", 2, "test", {"A": "A"}, [AlignedSegment(0, 1, "A", "Исходный")])
     ref = export_documents(dialogue, local.access.directory() / "results")["json"].parent.name
     draft = {"0": {"text": "Исправлено"}}
@@ -440,7 +460,7 @@ def test_publish_failure_before_export_preserves_original(local, monkeypatch):
 
     monkeypatch.setattr("docx.document.Document.save", fail)
     with pytest.raises(OSError):
-        local.publish(ref, dialogue, rev)
+        local.publish(ref, materialize(dialogue, draft), rev)
     assert local.draft(ref) == (rev, draft)
     assert local.audio.result_count() == 1
     assert local.audio.result(ref).segments[0].text == "Исходный"

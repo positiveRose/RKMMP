@@ -133,6 +133,10 @@ edit(ui, ref, store.audio.result(ref), True, position=1.275)
     app.button(key="edit_0").click().run()
     app.text_area[0].set_value("Новая фраза три четыре").run()
     assert store.draft(ref)[1]["0"]["text"] == "Новая фраза три четыре"
+    assert next(b for b in app.button if b.label == "Сохранить новую версию").disabled
+    click("Готово")
+    assert not next(b for b in app.button if b.label == "Сохранить новую версию").disabled
+    app.button(key="edit_0").click().run()
     click("Взять время с плеера")
     click("Подтвердить разделение")
     assert len(current_segments(store, ref, store.audio.result(ref))) == 4

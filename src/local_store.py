@@ -152,14 +152,23 @@ class LocalStore:
         return source, job.digest
 
     def publish(self, ref, dialogue, rev):
-        job = self.job(ref, self.audio.result(ref))
-        if job:
-            dialogue.metadata["local_recording"] = job.id
+        from src.local_editor import materialize
+
+        source = self.audio.result(ref)
+        job = self.job(ref, source)
         self.audio.queue.check_storage()
         with self._draft_db() as db:
             db.execute("BEGIN IMMEDIATE")
-            if db.execute("SELECT rev FROM drafts WHERE ref=?", (ref,)).fetchone() != (rev,):
+            row = db.execute("SELECT rev,data FROM drafts WHERE ref=?", (ref,)).fetchone()
+            if row is None or row[0] != rev:
                 raise ValueError("Черновик изменён в другой вкладке")
+            # A matching revision alone cannot prove that the caller used the same text.
+            expected = materialize(source, json.loads(row[1]))
+            if job:
+                expected.metadata["local_recording"] = job.id
+                dialogue.metadata["local_recording"] = job.id
+            if dialogue.to_dict() != expected.to_dict():
+                raise ValueError("Содержимое версии не совпадает с сохранённым черновиком")
             # A completed file rename can survive a failed SQLite commit.
             # A retry of the same draft must reuse the export rather than publish it twice.
             identifier = sha256(json.dumps([ref, rev, dialogue.to_dict()], sort_keys=True,

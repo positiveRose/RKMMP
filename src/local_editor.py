@@ -348,7 +348,12 @@ def _save(ui, ref, data, draft):
 
 def _actions(ui, ref, data, draft):
     save, export, index, search = st.columns(4)
-    if save.button("Сохранить новую версию", type="primary", disabled=not draft.changes or draft.failed):
+    # Clicking a button can reach Streamlit before the text area's blur event.
+    # Do not publish and clear the draft while an editor still owns pending input.
+    editing = ui.state.get("draft_" + ref + "_editing") is not None
+    if editing:
+        save.caption("Завершите правку кнопкой «Готово» перед сохранением версии.")
+    if save.button("Сохранить новую версию", type="primary", disabled=editing or not draft.changes or draft.failed):
         try:
             _save(ui, ref, data, draft)
         except ValueError:
@@ -358,7 +363,7 @@ def _actions(ui, ref, data, draft):
             st.caption("Экспортируется сохранённая версия без черновика.")
         if menu.open:
             local_downloads(ui.audio, ref)
-    if index.button("Добавить в базу знаний", disabled=bool(draft.changes) or draft.failed):
+    if index.button("Добавить в базу знаний", disabled=editing or bool(draft.changes) or draft.failed):
         from src.rag.documents import MAX_FILE
         if len(ui.audio.read(ref, "json")) > MAX_FILE:
             st.warning("Для индексации нужен JSON до 8 МиБ. Экспорт по-прежнему доступен.")

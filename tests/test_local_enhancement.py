@@ -224,11 +224,14 @@ def test_damage_rejected_before_delivery(store, recording, ext):
     execution.export(lambda: export_documents(dialogue, execution.output))
     queue.complete(job, *execution.export_reference)
     rev = store.save_draft(key, 0, {"0": {"text": "Нет"}})
-    manual = store.publish(key, dialogue, rev)
+    from src.local_editor import materialize
+    manual = store.publish(key, materialize(dialogue, store.draft(key)[1]), rev)
+    assert store.audio.result(manual).segments[0].text == "Нет"
     for ref in (key, manual):
         target = store.audio._file(ref, ext)
         data = target.read_bytes()
-        damaged = b"XX" + data[2:] if ext == "docx" else data.replace("Да".encode(), "Но".encode())
+        before, after = ("Да", "Но") if ref == key else ("Нет", "Так")
+        damaged = b"XX" + data[2:] if ext == "docx" else data.replace(before.encode(), after.encode())
         assert len(damaged) == len(data) and data != damaged
         target.write_bytes(damaged)
         with pytest.raises(ValueError, match="повреждена"):
