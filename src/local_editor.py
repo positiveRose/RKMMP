@@ -491,10 +491,15 @@ def _structural_edit(ui, ref, draft, changes):
 
 
 def _edit_row(ui, ref, data, draft, index, row, following, position, names):
-    key = f"draft_{ref}_{index}_{draft.epoch}"
+    epoch = draft.epoch
+    key = f"draft_{ref}_{index}_{epoch}"
     options = [None, *names]
 
     def changed(field, key):
+        # A late blur event can arrive after a merge, split, undo or redo.
+        # Its widget still contains the previous row's text and speaker.
+        if draft.epoch != epoch:
+            return
         draft.record(ui.store, ref, change(data, draft.changes, index, **{field: ui.state[key]}))
 
     with st.container(border=True):

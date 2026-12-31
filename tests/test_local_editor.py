@@ -259,3 +259,32 @@ def test_version_comparison_shows_review_and_speaker_changes(dialogue):
     changed = materialize(dialogue, {"0": {"speaker": "B"}})
     changed.speakers["B"] = dialogue.speakers["A"]
     assert _summary(dialogue, 0) != _summary(changed, 0)
+
+
+def test_late_editor_events_do_not_revert_merged_text(workspace, dialogue, monkeypatch):
+    from types import SimpleNamespace
+    from src import local_editor
+
+    store, ref = workspace
+    draft = Draft(*store.draft(ref))
+    ui = SimpleNamespace(state={"draft_" + ref + "_editing": 0}, store=store)
+    callbacks = []
+
+    def capture(*args, **kwargs):
+        ui.state[kwargs["key"]] = "A" if kwargs["args"][0] == "speaker" else args[1]
+        callbacks.append((kwargs["on_change"], kwargs["args"]))
+
+    monkeypatch.setattr(local_editor.st, "selectbox", capture)
+    monkeypatch.setattr(local_editor.st, "text_area", capture)
+    monkeypatch.setattr(local_editor, "_merge_controls", lambda *args: None)
+    monkeypatch.setattr(local_editor, "_split_controls", lambda *args: None)
+    monkeypatch.setattr(local_editor.st, "rerun", lambda: None)
+    local_editor._edit_row(ui, ref, dialogue, draft, 0, vars(dialogue.segments[0]),
+                           vars(dialogue.segments[1]), None, dialogue.speakers)
+    local_editor._structural_edit(ui, ref, draft, merge(dialogue, {}, 0, "B"))
+    for callback, args in callbacks:
+        callback(*args)
+    assert draft.rev == 1
+    assert materialize(dialogue, draft.changes).segments[0] == AlignedSegment(
+        .25, 6, "B", "Раз два три четыре Пять шесть")
+    assert store.draft(ref) == (1, draft.changes)
