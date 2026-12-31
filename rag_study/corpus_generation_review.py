@@ -19,8 +19,8 @@ MODES = (*ARCHIVE_RANKS, "G2")
 # reference answer and identify admissible evidence groups by start offsets.
 def review_reference(question, review):
     qid = question["question_id"]
-    audited = qid in review
     item = review.get(qid, {})
+    audited = bool(item.get("evidence"))
     facts = question["facts"]
     if "evidence" in item:
         updated = []

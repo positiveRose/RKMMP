@@ -143,6 +143,9 @@ def test_mvp_evidence_requires_a_decision_or_proposal_with_confirmation():
     question = {"question_id": "demo", "answerability": "answerable", "reference_answer": "Две недели.",
                 "facts": [{"fact": "Срок проверки", "A": [[proposed], [confirmed], [restated]]}]}
     review = {"demo": {"evidence": [[[410], [310, 320]]]}}
+    assert review_reference(question, {"demo": {}})["review_status"] == "corpus_preliminary"
+    assert review_reference(question, {"demo": {"reference_answer": "Две недели."}})[
+        "review_status"] == "corpus_preliminary"
     audited = review_reference(question, review)
     assert audited["facts"][0]["A"] == [[restated], [proposed, confirmed]]
     assert question["facts"][0]["A"] == [[proposed], [confirmed], [restated]]

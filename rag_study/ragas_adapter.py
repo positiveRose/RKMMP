@@ -176,8 +176,8 @@ async def score_generated(name, fields, row, scorers, embedding_error):
         status = "generation_error"
     elif row.get("status") in ("insufficient", "ambiguous") or row.get("answerability") in ("unanswerable", "ambiguous"):
         status = "excluded_refusal_or_ambiguity"
-    elif (name == "FactualCorrectness" and "expected" not in row
-          and row.get("reference_review") not in ("source_spans_reviewed", "human_verified")):
+    elif (name == "FactualCorrectness" and row.get("reference_review") not in (
+            "synthetic_verified", "source_spans_reviewed", "human_verified")):
         status = "unverified_reference"
     elif any(not row.get(field) for field in fields):
         status = "missing_input"

@@ -148,6 +148,26 @@ def test_native_completion_rejects_mismatches(result):
         AnswerGenerator(backend).generate("Когда?", [hit("план.txt", "Релиз в пятницу")])
 
 
+@pytest.mark.parametrize("review, expected_status", [
+    (None, "unverified_reference"), ("corpus_preliminary", "unverified_reference"),
+    ("synthetic_verified", "scored"), ("source_spans_reviewed", "scored"), ("human_verified", "scored"),
+])
+def test_factual_correctness_requires_reviewed_reference(review, expected_status):
+    class Metric:
+        calls = 0
+
+        async def ascore(self, **fields):
+            self.calls += 1
+            return SimpleNamespace(value=.5)
+
+    metric = Metric()
+    row = dict(response="Ответ", reference="Эталон", expected=None, reference_review=review)
+    result = asyncio.run(score_generated("FactualCorrectness", ("response", "reference"), row,
+                                         {"FactualCorrectness": metric}, None))
+    assert result["status"] == expected_status
+    assert metric.calls == int(expected_status == "scored")
+
+
 def test_score_adapter_preserves_undefined_and_checkpoints(tmp_path):
     class Metric:
         async def ascore(self, **fields):
