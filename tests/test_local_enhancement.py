@@ -124,9 +124,40 @@ def test_job_identity_and_pipeline_use_the_same_verified_pcm(store, recording, m
     gate = LocalSession(None, store=store)
     owner, _ = client(gate)
     path = "/_local/cleaned/" + key
+    peaks = gate.waveforms(key, cleaned=True)
+    assert set(peaks) == {"recording", "cleaned"}
+    assert len(peaks["recording"]) == len(peaks["cleaned"]) == 512
+    assert all(v == pytest.approx(16 / 32768, abs=.00005) for v in peaks["recording"])
     response = owner.get(path, headers={"Range": "bytes=0-31"})
     assert response.status_code == 206 and response.content.startswith(b"RIFF")
     assert owner.get("/_local/recording/" + key).content == recording.payload
+    original_path = "/_local/recording/" + key
+    for value, expected in (("bytes=-10", recording.payload[-10:]), ("bytes=4-", recording.payload[4:])):
+        result = owner.get(original_path, headers={"Range": value})
+        assert result.status_code == 206 and result.content == expected
+    head = owner.head(original_path, headers={"Range": "bytes=3-9"})
+    assert head.status_code == 206 and head.headers["content-length"] == "7" and not head.content
+    for value in ("", "bytes=0-1,2-3", "bytes=-0", "bytes=999999-", "bytes=9-3", "bytes=--1"):
+        result = owner.get(original_path, headers={"Range": value})
+        assert result.status_code == 416 and not result.content
+        assert result.headers["content-range"] == f"bytes */{len(recording.payload)}"
+    for method in (owner.get, owner.head):
+        stale = method(original_path, headers={"Range": "bytes=1-2", "If-Range": '"stale"'})
+        assert stale.status_code == 200 and stale.headers["content-length"] == str(len(recording.payload))
+    original = gate.recording
+
+    def replace_before_delivery(*args, **kwargs):
+        response = original(*args, **kwargs)
+        replacement = source.with_suffix(".other")
+        replacement.write_bytes(b"X" * len(recording.payload))
+        replacement.replace(source)
+        return response
+
+    with monkeypatch.context() as patch:
+        patch.setattr(gate, "recording", replace_before_delivery)
+        response = owner.get(original_path, headers={"Range": "bytes=0-31"})
+        assert (response.status_code, response.content) in [(404, b""), (206, recording.payload[:32])]
+    source.write_bytes(recording.payload)
     (execution.root / "prepared.wav").write_bytes(b"invalid")
     assert owner.get(path).status_code == 404
     source.unlink()
@@ -152,3 +183,184 @@ def test_revoking_session_stops_next_media_chunk(store):
 
     asyncio.run(stream())
     assert len(sent) == 1
+
+
+def test_preview_recovery_after_cleanup_failure(store, recording, monkeypatch):
+    from src.backup import _source_files
+    with monkeypatch.context() as patch:
+        def locked(_):
+            raise PermissionError("locked")
+        patch.setattr("src.local_preview._clean", locked)
+        with pytest.raises(PermissionError):
+            listen(store, recording, 0)
+    with pytest.raises(ValueError, match="pending uploads"):
+        list(_source_files(store.access.accounts))
+    assert list((store.root / "tmp").glob("preview-*"))
+    recover_previews(store)
+    assert not list((store.root / "tmp").glob("preview-*"))
+    assert list(_source_files(store.access.accounts))
+
+
+def test_dead_download_references_cannot_block_new_upload(store, recording):
+    gate = LocalSession(None, store=store)
+    _, token = client(gate)
+    for _ in range(5):
+        gate.downloads.register(gate, token, replace(recording))
+    gate.downloads.register(gate, token, recording)
+    assert len(gate.downloads.pending) == 1
+
+
+@pytest.mark.parametrize("ext", ["txt", "docx", "json"])
+def test_damage_rejected_before_delivery(store, recording, ext):
+    from src.document_export import export_documents
+    from src.models import Dialogue, AlignedSegment
+
+    queue = store.audio.queue
+    key = queue.submit(store.access.identity, "sample.wav", recording.payload, Settings())
+    job = queue.claim("test")
+    execution = Execution(queue, job, Event())
+    dialogue = Dialogue("sample.wav", "ru", 1, "2026-01-01T00:00:00Z", {"A": "Иван"},
+                        [AlignedSegment(0, .5, "A", "Да")])
+    execution.export(lambda: export_documents(dialogue, execution.output))
+    queue.complete(job, *execution.export_reference)
+    rev = store.save_draft(key, 0, {"0": {"text": "Нет"}})
+    manual = store.publish(key, dialogue, rev)
+    for ref in (key, manual):
+        target = store.audio._file(ref, ext)
+        data = target.read_bytes()
+        damaged = b"XX" + data[2:] if ext == "docx" else data.replace("Да".encode(), "Но".encode())
+        assert len(damaged) == len(data) and data != damaged
+        target.write_bytes(damaged)
+        with pytest.raises(ValueError, match="повреждена"):
+            store.audio.read(ref, ext)
+        if ext == "json":
+            with pytest.raises(ValueError, match="повреждена"):
+                store.index(ref)
+        target.write_bytes(data)
+        assert store.audio.read(ref, ext) == data
+
+
+def test_cancelled_job_requires_explicit_retry(store, recording):
+    queue = store.audio.queue
+    identity = store.access.identity
+    key = queue.submit(identity, "sample.wav", recording.payload, Settings())
+    queue.cancel(identity, key)
+    assert queue.submit(identity, "sample.wav", recording.payload, Settings()) == key
+    assert queue.claim("test") is None
+    queue.retry(identity, key)
+    assert queue.get(identity, key).status == "queued"
+    with pytest.raises(JobRejected):
+        queue.retry(identity, key)
+    assert queue.claim("test").id == key
+    assert queue.count(identity) == 1
+
+def test_owner_revocation_stops_remaining_chunks(store):
+    import asyncio
+
+    gate = LocalSession(None, store=store)
+    _, token = client(gate)
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+        with store.access.accounts.connection(write=True) as db:
+            db.execute("UPDATE users SET active=0")
+
+    async def stream():
+        checked = gate.media_sender(token, send)
+        await checked({"type": "http.response.start"})
+        with pytest.raises(ConnectionAbortedError):
+            await checked({"type": "http.response.body", "body": b"next"})
+
+    asyncio.run(stream())
+    assert len(sent) == 1 and gate.valid(token)
+
+
+def test_preview_collision_preserves_foreign_file(store, recording, monkeypatch):
+    from uuid import UUID
+
+    fixed = UUID(int=1)
+    monkeypatch.setattr("src.audio_jobs.uuid4", lambda: fixed)
+    folder = store.root / "tmp" / ("preview-" + fixed.hex)
+    folder.mkdir(parents=True)
+    (folder / "source.wav").write_bytes(recording.payload)
+    with pytest.raises(FileExistsError):
+        listen(store, recording, 0)
+    recover_previews(store)
+    assert (folder / "source.wav").read_bytes() == recording.payload
+
+
+def test_null_digest_is_not_a_legacy_version(store):
+    from src.models import Dialogue, AlignedSegment
+
+    dialogue = Dialogue("a.wav", "ru", 1, "2026-01-01T00:00:00Z", {"A": "Иван"},
+                        [AlignedSegment(0, .5, "A", "Да")])
+    from src.document_export import export_documents
+
+    ref = export_documents(dialogue, store.access.directory() / "results")["json"].parent.name
+    saved = store.audio.save(ref, dialogue)
+    path = store.audio._file(saved, "txt")
+    manifest = path.parent / "transcript.sha256.json"
+    hashes = json.loads(manifest.read_bytes())
+    hashes["txt"] = None
+    manifest.write_text(json.dumps(hashes), encoding="utf8")
+    path.write_bytes(b"damaged")
+    with pytest.raises(ValueError):
+        store.audio.read(saved, "txt")
+    for value in (None, [], {}, {"txt": "a" * 64}):
+        manifest.write_text(json.dumps(value), encoding="utf8")
+        with pytest.raises(ValueError):
+            store.audio.read(saved, "txt")
+
+
+def test_old_video_checkpoint_is_not_reused(store, recording):
+    queue = store.audio.queue
+    key = queue.submit(store.access.identity, "video.mp4", recording.payload, Settings())
+    job = queue.claim("test")
+    first = Execution(queue, job, Event())
+    first.context.pop("media_timeline_revision", None)
+    old = first.root / "old.wav"
+    old.write_bytes(recording.payload)
+    first.pcm(lambda: (old, 1))
+    queue.fail(job, "worker")
+    queue.retry(store.access.identity, key)
+    second = Execution(queue, queue.claim("test"), Event())
+    new = second.root / "new.wav"
+    new.write_bytes(recording.payload)
+    _, duration = second.pcm(lambda: (new, 2))
+    assert duration == 2 and not second.reused
+
+
+def test_backup_checks_original_mkv_track(store, recording, tmp_path):
+    from src.backup import backup, restore
+
+    queue = store.audio.queue
+    queue.submit(store.access.identity, "video.mkv", recording.payload, Settings(noise_reduction=12))
+    job = queue.claim("test")
+    execution = Execution(queue, job, Event())
+    original = execution.root / "original.wav"
+    original.write_bytes(recording.payload)
+    filtered = execution.root / "filtered.wav"
+    filtered.write_bytes(recording.payload)
+    execution.pcm(lambda: (filtered, 1))
+    queue.fail(job, "worker")
+    backup(queue.accounts.root, tmp_path / "intact")
+    restore(tmp_path / "intact", tmp_path / "restored")
+    assert (tmp_path / "restored" / original.relative_to(queue.accounts.root)).read_bytes() == recording.payload
+    original.write_bytes(b"damaged")
+    with pytest.raises(ValueError, match="checksum"):
+        backup(queue.accounts.root, tmp_path / "bad")
+
+def test_backup_rejects_preexisting_damage_in_manual_version(store, tmp_path):
+    from src.backup import backup
+    from src.document_export import export_documents
+    from src.models import Dialogue, AlignedSegment
+
+    dialogue = Dialogue("a.wav", "ru", 1, "2026-01-01T00:00:00Z", {"A": "Иван"},
+                        [AlignedSegment(0, .5, "A", "Да")])
+    ref = export_documents(dialogue, store.access.directory() / "results")["json"].parent.name
+    saved = store.audio.save(ref, dialogue)
+    path = store.audio._file(saved, "txt")
+    path.write_bytes(path.read_bytes().replace("Да".encode(), "Но".encode()))
+    with pytest.raises(ValueError, match="checksum"):
+        backup(store.access.accounts.root, tmp_path / "damaged")

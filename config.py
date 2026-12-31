@@ -30,7 +30,7 @@ os.environ.setdefault("TORCH_HOME", str(AI_STORAGE / "cache" / "torch"))
 @dataclass(frozen=True)
 class Settings:
     model: str = 'small'
-    language: str = 'ru'
+    language: str | None = 'ru'
     device: str = 'auto'
     num_speakers: int | None = None
     beam_size: int = 5

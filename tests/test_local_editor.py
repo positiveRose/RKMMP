@@ -3,6 +3,8 @@ import sqlite3
 import pytest
 
 from src.document_export import docx_paragraphs, export_documents, plain_text
+from src.audio_checkpoint import Execution
+from threading import Event
 from src.local_editor import Draft, change, current_segments, materialize, merge, split, version_labels
 from src.local_profile import create_profile
 from src.local_store import LocalStore
@@ -154,10 +156,9 @@ def test_versions_appear_immediately_and_are_grouped_by_job(dialogue, workspace)
     for payload in [b"example-one", b"example-two"]:
         key = queue.submit(store.access.identity, dialogue.source, payload, Settings(device="cpu"))
         job = queue.claim("editor-test")
-        output = queue.attempt_root(job) / "output"
-        folder = export_documents(dialogue, output)["json"].parent.name
-        queue.checkpoint(job, "export", "test")
-        queue.complete(job, job.generation, folder)
+        execution = Execution(queue, job, Event())
+        execution.export(lambda: export_documents(dialogue, execution.output))
+        queue.complete(job, *execution.export_reference)
         jobs.append(key)
     first, second = jobs
     assert "Версия 1" in version_labels(store, [first])[first]
@@ -196,9 +197,9 @@ def test_speaker_filter_after_edit_and_reindex(workspace, dialogue):
     queue = store.audio.queue
     key = queue.submit(store.access.identity, dialogue.source, b"synthetic", Settings(device="cpu"))
     job = queue.claim("editor-test")
-    folder = export_documents(dialogue, queue.attempt_root(job) / "output")["json"].parent.name
-    queue.checkpoint(job, "export", "test")
-    queue.complete(job, job.generation, folder)
+    execution = Execution(queue, job, Event())
+    execution.export(lambda: export_documents(dialogue, execution.output))
+    queue.complete(job, *execution.export_reference)
     doc, _ = store.index(key)
 
     def hits(speaker):
@@ -216,3 +217,45 @@ def test_speaker_filter_after_edit_and_reindex(workspace, dialogue):
     block = hits("B")[0].chunk.blocks[0]
     assert block.start_seconds == 1.275 and block.speaker == "B"
     assert store.index(saved)[1] == "duplicate"
+
+
+def test_export_preserves_short_utterances_and_overlap_without_inferred_speaker(tmp_path):
+    import json
+    from docx import Document
+
+    dialogue = Dialogue("Тест.wav", "ru", 2, "2026-01-01T00:00:00Z", {"A": "Анна", "B": "Борис"},
+                        [AlignedSegment(0, .125, "A", "Да"), AlignedSegment(.1, .5, None, "Ага",
+                         uncertain=True, overlapping_speakers=["A", "B"]), AlignedSegment(1.9, 2, "B", "О!")],
+                        overlaps=[{"start": .1, "end": .125, "speakers": ["A", "B"]}])
+    paths = export_documents(dialogue, tmp_path)
+    expected = ["[00:00:00.000 – 00:00:00.125] Анна (A):", "Да", "",
+                "[00:00:00.100 – 00:00:00.500] Говорящий не определён (UNKNOWN) "
+                "[неуверенное назначение] [перекрытие речи]:", "Ага", "",
+                "[00:00:01.900 – 00:00:02.000] Борис (B):", "О!"]
+    assert paths["txt"].read_text("utf8").splitlines()[-len(expected):] == expected
+    assert [p.text for p in Document(paths["docx"]).paragraphs][-len(expected):] == expected
+    raw = paths["json"].read_bytes()
+    parsed = json.loads(raw)
+    assert parsed["overlaps"] == [{"start": .1, "end": .125, "speakers": ["A", "B"]}]
+    assert [(s["text"], s["speaker"]) for s in parsed["segments"]] == [("Да", "A"), ("Ага", None), ("О!", "B")]
+    imported = load_document("transcript.json", raw)
+    assert [block.speaker for block in imported.blocks] == ["A", "UNKNOWN", "B"]
+
+def test_split_and_merge_preserve_line_breaks(dialogue):
+    from src.local_editor import split, merge, materialize
+
+    dialogue.segments[0].text = "Да,\n  согласен"
+    segment = dialogue.segments[0]
+    draft = split(dialogue, {}, 0, 1, (segment.start + segment.end) / 2, segment.speaker, segment.speaker)
+    result = materialize(dialogue, merge(dialogue, draft, 0, segment.speaker))
+    assert result.segments[0].text == "Да,\n  согласен"
+
+def test_version_comparison_shows_review_and_speaker_changes(dialogue):
+    from src.local_editor import _summary, materialize
+
+    reviewed = materialize(dialogue, {"checked": [0]})
+    assert "Проверено" in _summary(reviewed, 0)
+    assert _summary(reviewed, 0) != _summary(dialogue, 0)
+    changed = materialize(dialogue, {"0": {"speaker": "B"}})
+    changed.speakers["B"] = dialogue.speakers["A"]
+    assert _summary(dialogue, 0) != _summary(changed, 0)

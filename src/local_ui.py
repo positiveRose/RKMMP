@@ -20,7 +20,7 @@ from src.rag.deepseek import DeepSeek, DeepSeekBackend
 from src.rag.embeddings import REVISION
 from src.rag.external_budget import Ledger, Policy
 from src.ui_audio import player
-from src.local_editor import version_labels, edit, current_segments
+from src.local_editor import version_labels, edit, current_segments, _page
 from src.local_preview import Upload, listen
 from src.ui_search import MAX_QUESTION_LENGTH, display_source, search
 
@@ -135,6 +135,7 @@ class Site:
     def go(self, key, **values):
         self.state.update(values)
         if key == "transcripts":
+            self.state.pop("seek_index", None)
             self.state.seek_revision = self.state.get("seek_revision", 0) + 1
             self.state.pop("selected_version", None)
         if key == "questions" and "document_scope" in values:
@@ -179,7 +180,11 @@ class Site:
             with st.container(border=True):
                 left, right = st.columns([3, 1])
                 left.text(job.source_name)
-                left.caption(STATUS[job.status] + " · " + job.id[:8])
+                left.caption(STATUS[job.status])
+                with left.expander("Сведения о задании"):
+                    st.text(job.id)
+                if job.status in ("failed", "cancelled") and job.manual_retries:
+                    right.caption("Повтор уже использован.")
                 if job.status in ACTIVE:
                     left.progress(job.progress, text=STAGE.get(job.stage, "Ожидание"))
                     if right.button("Отменить", key="cancel_" + job.id):
@@ -187,18 +192,19 @@ class Site:
                         st.rerun()
                 elif job.status == "failed":
                     left.warning(f"Причина: {job.error}. Попыток: {job.attempts}.")
-                    if right.button("Повторить", key="retry_" + job.id):
+                    if not job.manual_retries and right.button("Повторить", key="retry_" + job.id):
                         self.audio.queue.retry(self.store.access.identity, job.id)
                         st.rerun()
+                elif job.status == "cancelled" and not job.manual_retries and right.button(
+                        "Повторить отменённое", key="retry_" + job.id):
+                    self.audio.queue.retry(self.store.access.identity, job.id)
+                    st.rerun()
                 elif job.status == "completed" and right.button("Открыть", key="open_" + job.id):
                     self.go("transcripts", selected_ref=job.id, seek=0)
 
     @staticmethod
     def page_number(total, label, key=None):
-        if total <= 50:
-            return 0
-        number = st.number_input(label, 1, (total + 49) // 50, 1, key=key)
-        return (number - 1) * 50
+        return _page(total, label, key or "page_" + label)
 
     @st.fragment(run_every=3)
     def queue_status(self):
@@ -221,10 +227,10 @@ class Site:
         count = st.number_input("Количество говорящих (0 — автоматически)", 0, 50, 0)
         filters = self.sound_options(uploaded)
         with st.expander("Параметры распознавания"):
-            language = st.selectbox("Язык записи", ["ru", "en", "de", "fr", "es", "uk", None],
+            language = st.selectbox("Язык записи", ["ru", "en", "de", "fr", "es", "uk", "auto"],
                                     format_func=lambda value: {"ru": "Русский", "en": "Английский", "de": "Немецкий",
                                                               "fr": "Французский", "es": "Испанский", "uk": "Украинский",
-                                                              None: "Определить автоматически"}[value])
+                                                              "auto": "Определить автоматически"}[value])
             beam = st.number_input("Размер луча поиска", 1, 10, 5)
             vad = st.checkbox("Фильтр речевой активности (VAD)", True)
             context = st.checkbox("Учитывать текст предыдущего сегмента")
@@ -239,14 +245,21 @@ class Site:
             missing.append("обработчик очереди")
         if missing:
             st.warning("Для запуска нужны " + ", ".join(missing) + ". Поиск по документам доступен.")
-        if st.button("Начать обработку", type="primary", disabled=uploaded is None or bool(missing)):
+        if st.button("Начать обработку", type="primary", disabled=uploaded is None or bool(missing) or filters is None):
             with correlation() as op, observe("audio_upload"):
                 job = self.audio.enqueue(uploaded.name, uploaded.getbuffer(),
                                          Settings(model=model, device=device, num_speakers=count or None,
-                                                  language=language, **filters,
+                                                  language=None if language == "auto" else language, **filters,
                                                   beam_size=beam, vad_filter=vad,
                                                   condition_on_previous_text=context), correlation_id=op)
-            self.state.notice = "Задание принято · " + job[:8]
+            current = self.audio.queue.get(self.store.access.identity, job)
+            status = current.status
+            self.state.notice = {"cancelled": "Задание отменено. Для запуска выберите «Повторить отменённое».",
+                                 "failed": "Предыдущая попытка завершилась ошибкой. Выберите «Повторить».",
+                                 "completed": "Запись уже обработана. Откройте результат в очереди."}.get(
+                                     status, "Задание принято.")
+            if status in ("failed", "cancelled") and current.manual_retries:
+                self.state.notice = STATUS[status] + ". Повтор уже использован."
             st.rerun()
         st.subheader("Очередь")
         if st.button("Обновить состояния"):
@@ -254,7 +267,6 @@ class Site:
         self.jobs()
 
     def sound_options(self, uploaded):
-        from hashlib import sha256
         from src.local_session import COOKIE
 
         def reset():
@@ -275,7 +287,7 @@ class Site:
             start = st.number_input("Начало фрагмента, с", min_value=0., max_value=float(self.audio.queue.limits.duration),
                                     step=1., format="%.3f", key="preview_start")
             st.caption("Первые 15 секунд от выбранной позиции. Оригинал сохраняется без изменений.")
-            identity = (uploaded.file_id, sha256(uploaded.getbuffer()).digest(), noise, normalize, hum, start) if uploaded else None
+            identity = (uploaded.file_id, noise, normalize, hum, start) if uploaded else None
             if identity != self.state.get("sound_identity"):
                 self.services.session.downloads.discard(self.state.pop("sound_download", None))
                 previous = self.state.get("sound_identity")
@@ -284,14 +296,25 @@ class Site:
                 for key in ("sound_preview", "sound_upload"):
                     self.state.pop(key, None)
                 self.state.sound_identity = identity
+            from src.audio_enhancement import Enhancement, filters_available
+            options = Enhancement(noise, normalize, hum)
+            try:
+                executable = Path(ffmpeg_path()).is_file()
+            except (OSError, RuntimeError):
+                executable = False
+            available = executable and filters_available(options)
             buttons = st.columns(3)
-            preview = buttons[0].button("Прослушать фрагмент", disabled=not uploaded)
-            download = buttons[1].button("Подготовить WAV", disabled=not uploaded or not enabled)
+            preview = buttons[0].button("Прослушать фрагмент", disabled=not uploaded or not available)
+            download = buttons[1].button("Подготовить WAV", disabled=not uploaded or not enabled or not available)
             buttons[2].button("Сбросить настройки", on_click=reset)
+            if not executable:
+                st.warning("FFmpeg не найден. Установите imageio-ffmpeg или добавьте FFmpeg в PATH.")
+                return None
+            if not available:
+                st.warning("В этой сборке FFmpeg недоступны выбранные фильтры. Отключите их или выберите другую сборку.")
+                return None
             if preview or download:
-                from src.audio_enhancement import Enhancement
-                upload = Upload(Path(uploaded.name).suffix.lower(), uploaded.getvalue(),
-                                Enhancement(noise, normalize, hum))
+                upload = Upload(Path(uploaded.name).suffix.lower(), uploaded.getvalue(), options)
                 if preview:
                     self.state.pop("sound_preview", None)
                     try:
@@ -350,7 +373,7 @@ class Site:
                 for source in sources:
                     doc = docs.get(source["document"])
                     if doc and doc.version == source["version"]:
-                        st.caption(f"{doc.source or doc.name} · {doc.version[:12]} · "
+                        st.caption(f"{doc.source or doc.name} · "
                                    f"символы {source['start']}–{source['end']}")
                 if st.button("Удалить вопрос", key="delete_question_" + key):
                     history.delete(key)
@@ -485,7 +508,7 @@ class Site:
                                 index=choices.index(ref) if ref in choices else 0, key="selected_version",
                                 format_func=labels.__getitem__)
         if st.button("Открыть результат"):
-            self.state.update(selected_ref=selected, seek=0)
+            self.state.update(selected_ref=selected, seek=0, seek_index=None)
             self.state.seek_revision = self.state.get("seek_revision", 0) + 1
             st.rerun()
         if not ref:
@@ -529,9 +552,27 @@ class Site:
         if source:
             start = self.state.get("seek", 0)
             job = self.store.job(ref, data)
+            cleaned = bool(data.metadata.get("enhancement"))
+            waves = {}
+            if (source.suffix == ".wav" or cleaned) and st.checkbox(
+                    "Показать звуковую волну", key="show_wave_" + job.id,
+                    help="Пиковые уровни WAV. Нажмите на волну для перехода к нужному времени."):
+                if self.state.get("wave_job") != job.id:
+                    self.state.pop("wave_data", None)
+                try:
+                    if "wave_data" not in self.state:
+                        self.state.wave_data = self.services.session.waveforms(job.id, cleaned=cleaned)
+                        self.state.wave_job = job.id
+                    waves = self.state.wave_data
+                    if source.suffix == ".wav" and "recording" not in waves:
+                        st.info("Волна оригинала доступна для WAV с одним или двумя каналами до 48 кГц.")
+                except ERRORS:
+                    st.info("Волна доступна для WAV с одним или двумя каналами до 48 кГц.")
+            else:
+                self.state.pop("wave_data", None)
             with st.container(key="recording_player"):
                 position = player(job.id, start, self.state.get("seek_revision", 0), source.suffix == ".mp4",
-                                  cleaned=bool(data.metadata.get("enhancement")),
+                                  cleaned=cleaned, index=self.state.get("seek_index"), waves=waves,
                                   segments=current_segments(self.store, ref, data,
                                                             session_draft=self.state.get("draft_" + ref)), ref=ref)
         else:
@@ -545,15 +586,29 @@ class Site:
             st.warning("Связанная запись недоступна.")
             return None
 
+    @staticmethod
+    def document_labels(docs):
+        return {key: f"{i}. {doc.source or doc.name}" for i, (key, doc) in enumerate(docs.items(), 1)}
+
     def documents(self):
         st.title("Документы")
         docs = {d.id: d for d in self.rag.documents()}
         st.caption("TXT в UTF-8, DOCX или Dialogue JSON · до 8 МиБ. Поиск использует актуальные версии.")
-        target = st.selectbox("Документ для обновления", [None, *docs],
-                              format_func=lambda k: f"{docs[k].source or docs[k].name} · {k[:8]}"
-                              if k else "Новый документ")
+        labels = self.document_labels(docs)
+        offered = self.state.get("offered_documents")
+        snapshot = self.rag.store.snapshot(tuple(docs.values()))
+        self.state.offered_documents = snapshot
+        stale = offered is not None and offered != snapshot
+        if stale:
+            # A different document can have the same visible label in a second tab.
+            self.state.update_target = ""
+            st.warning("База знаний изменилась. Проверьте выбранный документ и подтвердите действие заново.")
+        target = st.selectbox("Документ для обновления", ["", *docs], key="update_target",
+                              format_func=lambda k: labels[k] if k else "Новый документ") or None
         upload = st.file_uploader("Файл документа", type=("txt", "docx", "json"), max_upload_size=8)
         if st.button("Индексировать", type="primary", disabled=upload is None):
+            if stale:
+                return
             self.audio.queue.check_storage(len(upload.getbuffer()))
             with observe("import"):
                 _, outcome = self.rag.put(upload.name, upload.getvalue(), target,
@@ -563,15 +618,18 @@ class Site:
             st.rerun()
         st.subheader(f"База знаний · {len(docs)}")
         for doc in docs.values():
-            with st.expander(f"{doc.source or doc.name} · {doc.version[:10]}"):
-                st.caption("Актуальная версия · " + doc.version[:12])
+            with st.expander(labels[doc.id]):
+                st.caption("Актуальная версия")
+                if st.checkbox("Технические сведения", key="details_" + doc.id):
+                    st.text(f"Документ {doc.id} · Версия {doc.version}")
                 if doc.aliases:
                     st.text("Подтверждённые форматы: " + ", ".join(doc.aliases))
                 if st.checkbox("Показать версии", key="versions_" + doc.id):
                     versions = self.rag.versions(doc.id)
+                    titles = {d.version: "Актуальная · в поиске" if d.version == doc.version
+                              else f"Архивная версия {i}" for i, d in enumerate(versions)}
                     version = st.selectbox("Версия для просмотра", versions,
-                                           format_func=lambda d: d.version[:12] +
-                                           (" · в поиске" if d.version == doc.version else " · архив"),
+                                           format_func=lambda d: titles[d.version],
                                            key="version_" + doc.id)
                     st.code(version.text, language=None, wrap_lines=True)
                 if (ref := self.source(doc)) and st.button("Открыть расшифровку", key="ref_" + doc.id):
@@ -607,24 +665,32 @@ class Site:
             self.state.pop("document_scope", None)
             self.state.pop("speaker", None)
         with st.expander("Фильтры поиска"):
+            labels = self.document_labels(docs)
             target = st.selectbox("Документ", [None, *docs], key="document_scope",
-                                  format_func=lambda k: f"{docs[k].source or docs[k].name} · {k[:8]}"
+                                  format_func=lambda k: labels[k]
                                   if k else "Все документы")
             doc = docs.get(target)
             version = None
             if doc:
-                version = st.selectbox("Версия в поисковом индексе", [doc.version])
+                version = doc.version
+                st.caption("В поиске актуальная версия документа.")
                 st.caption("Архивные версии доступны для просмотра в разделе «Документы».")
             meetings = sorted({str(d.metadata.get("meeting_id", d.source)) for d in documents if d.source})
             if self.state.get("meeting") not in meetings:
                 self.state.pop("meeting", None)
             meeting = st.selectbox("Встреча / источник", [None, *meetings], key="meeting",
-                                   format_func=lambda x: x or "Все источники")
+                                   format_func=lambda x: f"Источник · {x}" if x else "Все источники")
+            speaker_scope = (target, version)
+            if self.state.get("speaker_scope", speaker_scope) != speaker_scope:
+                self.state.pop("speaker", None)
+            self.state.speaker_scope = speaker_scope
             speakers = sorted({b.speaker for b in doc.blocks if b.speaker}) if doc else []
             if self.state.get("speaker") not in speakers:
                 self.state.pop("speaker", None)
             names = {b.speaker: b.speaker_name for b in doc.blocks if b.speaker_name} if doc else {}
             names["UNKNOWN"] = "Не определён"
+            for i, value in enumerate(speakers, 1):
+                names[value] = f"{i}. {names.get(value, 'Говорящий')}"
             speaker = st.selectbox("Говорящий", [None, *speakers], key="speaker",
                                    format_func=lambda x: names.get(x, x) if x else "Все говорящие",
                                    disabled=not speakers)

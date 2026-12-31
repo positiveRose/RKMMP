@@ -149,11 +149,15 @@ def split(data, draft, index, word, boundary, left, right):
     if not 0 < word < len(tokens) or not row["start"] < boundary < min(row["end"], data.duration):
         raise ValueError("Укажите границу между словами внутри реплики.")
     start = tokens[word].start()
+    # Keep line breaks and intentional spacing when the two parts are joined again.
+    left_text = row["text"][:start]
+    if left_text.endswith(" ") and not left_text[-2].isspace():
+        left_text = left_text[:-1]
     options = (None, *data.speakers)
     if left not in options or right not in options:
         raise ValueError("Неизвестный говорящий")
     parts = []
-    for text, begin, end, speaker in ((row["text"][:start].rstrip(), row["start"], boundary, left),
+    for text, begin, end, speaker in ((left_text, row["start"], boundary, left),
                                      (row["text"][start:], boundary, row["end"], right)):
         uncertain = speaker is None or (row["uncertain"] and row["speaker"] == speaker)
         overlaps = row["overlapping_speakers"]
@@ -178,8 +182,9 @@ def merge(data, draft, index, speaker):
         raise ValueError("Выберите говорящего объединённой реплики.")
     if not first["text"].strip() or not second["text"].strip():
         raise ValueError("Сначала заполните обе реплики.")
+    separator = "" if first["text"][-1].isspace() or second["text"][0].isspace() else " "
     combined = dict(first, start=min(first["start"], second["start"]), end=max(first["end"], second["end"]),
-                    text=first["text"].rstrip() + " " + second["text"].lstrip(), words=[],
+                    text=first["text"] + separator + second["text"], words=[],
                     overlapping_speakers=sorted(set(first["overlapping_speakers"] + second["overlapping_speakers"])),
                     speaker=speaker, uncertain=speaker is None or any(
                         row["speaker"] == speaker and row["uncertain"] for row in (first, second)))
@@ -254,8 +259,9 @@ class Draft:
         self.flush(store, ref)
 
 
-def seek(ui, start):
+def seek(ui, start, index=None):
     ui.state.seek = start
+    ui.state.seek_index = index
     ui.state.seek_revision = ui.state.get("seek_revision", 0) + 1
     st.rerun()
 
@@ -316,6 +322,17 @@ def _summary(data, index):
         return "—"
     segment = data.segments[index]
     name = data.speakers.get(segment.speaker, UNKNOWN)
+    if segment.speaker is not None:
+        name += f" · Голос {list(data.speakers).index(segment.speaker) + 1}"
+    flags = []
+    if segment.uncertain:
+        flags.append("Неуверенно")
+    if index in _checked(data, {}):
+        flags.append("Проверено")
+    if segment.overlapping_speakers:
+        flags.append("Перекрытие")
+    if flags:
+        name += " · " + " · ".join(flags)
     return f"{timestamp(segment.start)} – {timestamp(segment.end)} · {name}\n{segment.text}"
 
 
@@ -358,17 +375,19 @@ def _actions(ui, ref, data, draft):
         ui.go("questions")
 
 
-def _page(total, label, key):
+def _page(total, label, key, *, locked=None):
     pages = (total + PAGE_SIZE - 1) // PAGE_SIZE
     if pages < 2:
         return 0
+    if locked is not None:
+        st.session_state[key] = locked // PAGE_SIZE + 1
     if not 1 <= st.session_state.get(key, 0) <= pages:
         st.session_state[key] = 1
     left, direct, right, summary = st.columns([1, 2, 1, 5], vertical_alignment="center")
-    left.button("‹", key=key + "_prev", help="Предыдущая страница", disabled=st.session_state[key] == 1,
+    left.button("‹", key=key + "_prev", help="Предыдущая страница", disabled=locked is not None or st.session_state[key] == 1,
                 on_click=lambda: st.session_state.update({key: st.session_state[key] - 1}))
-    number = direct.number_input(label, 1, pages, key=key, label_visibility="collapsed")
-    right.button("›", key=key + "_next", help="Следующая страница", disabled=number == pages,
+    number = direct.number_input(label, 1, pages, key=key, label_visibility="collapsed", disabled=locked is not None)
+    right.button("›", key=key + "_next", help="Следующая страница", disabled=locked is not None or number == pages,
                  on_click=lambda: st.session_state.update({key: st.session_state[key] + 1}))
     summary.caption(f"Страница {number} из {pages}")
     return (number - 1) * PAGE_SIZE
@@ -508,7 +527,10 @@ def _intervals(data):
             start, end = item.get("start"), item.get("end")
             if type(start) in (float, int) and type(end) in (float, int) and 0 <= start < end <= data.duration:
                 intervals.add((start, end))
-    return sorted(intervals)
+    # Append new overlap intervals after the legacy list to preserve saved review indices.
+    overlaps = {(item["start"], item["end"]) for item in data.overlaps
+                if 0 <= item["start"] < item["end"] <= data.duration}
+    return sorted(intervals) + sorted(overlaps - intervals)
 
 
 def _diagnostics(ui, ref, data, playable, draft, rows):
@@ -562,10 +584,10 @@ def _display(ui, ref, data, draft, rows, playable, position):
     if not visible:
         st.info("Реплик по этим условиям нет.")
         return
-    offset = _page(len(visible), "Страница реплик", f"{base}_page_{len(visible)}")
-    if editing in visible and not offset <= visible.index(editing) < offset + PAGE_SIZE:
+    locked = visible.index(editing) if editing in visible else None
+    offset = _page(len(visible), "Страница реплик", f"{base}_page_{len(visible)}", locked=locked)
+    if locked is not None and len(visible) > PAGE_SIZE:
         st.info("Завершите редактирование перед переходом на другую страницу.")
-        offset = visible.index(editing) // PAGE_SIZE * PAGE_SIZE
     shown = visible[offset:offset + PAGE_SIZE]
     for i in shown:
         row = rows[i]
@@ -574,7 +596,7 @@ def _display(ui, ref, data, draft, rows, playable, position):
         label = timestamp(row["start"]) + " – " + timestamp(row["end"])
         if playable:
             if clock.button(label, key=f"seek_{i}", help="Перейти к фрагменту", type="tertiary"):
-                seek(ui, row["start"])
+                seek(ui, row["start"], i)
         else:
             clock.caption(label)
         color = colors.get(voice, "#81818a")

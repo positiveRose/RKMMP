@@ -112,7 +112,11 @@ class Services:
             self.marker.unlink(missing_ok=True)
 
     def open_browser(self):
-        if not webbrowser.open(self.session.issue(), new=2):
+        try:
+            opened = webbrowser.open(self.session.issue(), new=2)
+        except (OSError, webbrowser.Error):
+            opened = False
+        if not opened:
             print("Не удалось открыть браузер. Проверьте браузер по умолчанию и нажмите Enter.")
 
     def launch_browser(self, server):

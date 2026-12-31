@@ -11,7 +11,7 @@ from time import monotonic
 from uuid import uuid4
 
 from starlette.concurrency import run_in_threadpool
-from starlette.responses import FileResponse, Response
+from starlette.responses import Response
 
 from src.access import ID, private_path
 from src.audio_checkpoint import checksum, process_lock
@@ -31,12 +31,13 @@ class Upload:
 
 def _clean(folder):
     # Only managed preview files. Never recursively delete an arbitrary directory.
-    for entry in folder.iterdir():
-        entry = private_path(entry)
+    entries = [private_path(entry) for entry in folder.iterdir()]
+    for entry in entries:
         if not entry.is_file() or not re.fullmatch(r"audio_[0-9a-f]{32}\.wav|source\.[a-z0-9]+", entry.name):
             raise ValueError("Неизвестный файл в каталоге предпрослушивания.")
         if entry.name.startswith("source.") and entry.suffix not in SUPPORTED:
             raise ValueError("Неизвестный формат записи.")
+    for entry in entries:
         entry.unlink()
     folder.rmdir()
 
@@ -77,25 +78,35 @@ def scratch(store, upload, *, timeout=60):
     with process_lock(root / "preview.lock"):
         _recover(store, root)
         # Admission and preview share the queue's storage accounting.
-        with queue.scratch(store.access.identity, size + 3 * (limits.duration * 32000 + 4096)) as key:
+        def cleanup(key):
+            folder = private_path(root / ("preview-" + key))
+            if folder.exists():
+                _clean(folder)
+
+        def prepare(key):
+            # Reject collisions before registering ownership for crash recovery.
+            folder = private_path(root / ("preview-" + key))
+            if folder.exists():
+                raise FileExistsError("Каталог предпрослушивания уже существует.")
+
+        with queue.scratch(store.access.identity, size + 3 * (limits.duration * 32000 + 4096),
+                           cleanup=cleanup, prepare=prepare) as key:
             folder = root / ("preview-" + key)
             folder.mkdir(mode=0o700)
-            try:
-                source = folder / ("source" + upload.suffix)
-                with source.open("xb") as file:
-                    file.write(upload.payload)
-                before = sha256(upload.payload).hexdigest()
-                if checksum(source) != before:
-                    raise ValueError("Повреждён исходный файл.")
-                def run(command, **kwargs):
-                    kwargs["timeout"] = min(timeout, kwargs["timeout"])
-                    return subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kwargs)
-                decoded, duration = prepare_audio(source, folder, max_duration=limits.duration, runner=run)
-                yield source, decoded, duration
-                if checksum(source) != before:
-                    raise ValueError("Исходный файл изменился.")
-            finally:
-                _clean(folder)
+            source = folder / ("source" + upload.suffix)
+            with source.open("xb") as file:
+                file.write(upload.payload)
+            before = sha256(upload.payload).hexdigest()
+            if checksum(source) != before:
+                raise ValueError("Повреждён исходный файл.")
+            def run(command, **kwargs):
+                kwargs["timeout"] = min(timeout, kwargs["timeout"])
+                return subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kwargs)
+            decoded, duration = prepare_audio(source, folder, max_duration=limits.duration, runner=run)
+            yield source, decoded, duration
+            if checksum(source) != before:
+                raise ValueError("Исходный файл изменился.")
+
 
 
 def listen(store, upload, start):
@@ -103,7 +114,8 @@ def listen(store, upload, start):
     with scratch(store, upload) as (source, decoded, duration):
         info = probe_source(source)
         level = diagnose(decoded, max_duration=store.audio.queue.limits.duration)
-        original, filtered = preview(decoded, upload.options, start=start)
+        original, filtered = preview(decoded, upload.options, start=start,
+                                     max_duration=store.audio.queue.limits.duration)
     return info, level, original, filtered
 
 
@@ -153,7 +165,7 @@ class Downloads:
         key = uuid4().hex
         with self.lock:
             self.pending = {k: v for k, v in self.pending.items()
-                            if v[0] > monotonic() and gate.valid(v[1])}
+                            if v[0] > monotonic() and gate.valid(v[1]) and v[2]() is not None}
             if len(self.pending) >= 4:
                 raise ValueError("Завершите предыдущую загрузку.")
             self.pending[key] = (monotonic() + 120, session, ref(upload))
@@ -165,6 +177,7 @@ class Downloads:
 
     async def send(self, gate, session, key, scope, receive, send):
         from src.audio_enhancement import enhance
+        from src.local_session import RecordingResponse
         from contextlib import ExitStack
         headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
                    "Cross-Origin-Resource-Policy": "same-origin", "Referrer-Policy": "no-referrer"}
@@ -189,13 +202,16 @@ class Downloads:
                     gate.store.renew()
                     if not gate.valid(session):
                         return Response(status_code=403, headers=headers)
-                    return FileResponse(target, filename="cleaned.wav", media_type="audio/wav", headers=headers)
+                    response = RecordingResponse(target, checksum(target), limits.duration * 32000 + 4096,
+                                                 "audio/wav")
+                    response.headers["Content-Disposition"] = 'attachment; filename="cleaned.wav"'
+                    return response
                 try:
                     response = await run_in_threadpool(convert)
                 except (ValueError, RuntimeError, OSError, sqlite3.Error):
                     response = Response("Не удалось подготовить запись. Проверьте файл и свободное место.",
                                         status_code=422, headers=headers)
-            if isinstance(response, FileResponse):
+            if isinstance(response, RecordingResponse):
                 send = gate.media_sender(session, send)
             await response(scope, receive, send)
         finally:

@@ -80,10 +80,11 @@ class Job:
     deadline: float | None
     result: str | None
     worker: str | None
+    manual_retries: int = 0
 
 
 _COLUMN_NAMES = ("id,owner,status,generation,attempts,max_attempts,stage,progress,error,"
-                 "settings,source_name,suffix,digest,duration_limit,deadline,result,worker")
+                 "settings,source_name,suffix,digest,duration_limit,deadline,result,worker,manual_retries")
 _TERMINAL = frozenset(("completed", "failed", "cancelled"))
 
 
@@ -207,7 +208,7 @@ class AudioQueue:
             raise JobRejected("disk") from None
 
     @contextmanager
-    def scratch(self, identity, size):
+    def scratch(self, identity, size, *, cleanup=None, prepare=None):
         """Reserve preview disk space against concurrent upload and job admission."""
         key = uuid4().hex
         with self.accounts.connection(write=True) as db:
@@ -215,10 +216,15 @@ class AudioQueue:
             db.execute("CREATE TABLE IF NOT EXISTS local_previews (id TEXT PRIMARY KEY, owner TEXT NOT NULL,"
                        " bytes INTEGER NOT NULL CHECK(bytes>0))")
             self._space_for(db, size)
+            if prepare is not None:
+                prepare(key)
             db.execute("INSERT INTO local_previews VALUES (?,?,?)", (key, owner, size))
         try:
             yield key
         finally:
+            # Keep the durable reservation if cleanup fails, for the next recovery.
+            if cleanup is not None:
+                cleanup(key)
             with self.accounts.connection(write=True) as db:
                 db.execute("DELETE FROM local_previews WHERE id=? AND owner=?", (key, owner))
 
@@ -368,14 +374,15 @@ class AudioQueue:
                              (owner,key)).fetchone()
             if not row:
                 forbid()
-            if row[:2] != ("failed",0):
+            if row[0] not in ("failed", "cancelled") or row[1] != 0:
                 raise JobRejected("retry_unavailable")
             if os.getenv("RKMMP_AUDIO_CPU_ONLY") == "1" and json.loads(row[3])["device"] == "cuda":
                 raise JobRejected("config")
             self._capacity(db, owner, row[2])
             now = self.clock()
             db.execute("""UPDATE audio_jobs SET status='queued', ready=?, updated=?, done=NULL, error=NULL,
-                          manual_retries=1, attempts=0, cancel_requested=0 WHERE id=?""", (now,now,key))
+                          manual_retries=1, attempts=0, cancel_requested=0, stage=NULL, progress=0
+                          WHERE id=?""", (now,now,key))
             self._event(db, "manual_retry")
 
     def _transition(self, db, key, status, error, now, delay=0, result=None):

@@ -48,9 +48,10 @@ def _source_files(accounts):
         has_queue=db.execute("SELECT 1 FROM sqlite_master WHERE name='audio_jobs'").fetchone()
         if has_queue and db.execute("SELECT 1 FROM audio_jobs WHERE status='running' LIMIT 1").fetchone():
             raise ValueError("Stop audio processing before snapshot")
-        if db.execute("SELECT 1 FROM sqlite_master WHERE name='audio_uploads'").fetchone() and \
-                db.execute("SELECT 1 FROM audio_uploads LIMIT 1").fetchone():
-            raise ValueError("Resolve pending uploads before snapshot")
+        for table in ("audio_uploads", "local_previews"):
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone() and \
+                    db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
+                raise ValueError("Resolve pending uploads before snapshot")
     source=accounts.root
     for owner in users:
         if not ID.fullmatch(owner):
@@ -137,6 +138,23 @@ def verify(source):
         if key not in files or files[key]["sha256"] != expected:
             raise ValueError("Job checksum mismatch")
 
+    for key in files:
+        if not key.endswith(("/transcript.sha256.json", "/transcript.docx.sha256")):
+            continue
+        prefix = key.rsplit("/", 1)[0] + "/"
+        with private_path(base / key).open("rb") as stream:
+            raw = stream.read(1025)
+        if len(raw) > 1024:
+            raise ValueError("Invalid export checksum manifest")
+        if key.endswith(".docx.sha256"):
+            require_digest(prefix + "transcript.docx", raw.decode("ascii"))
+            continue
+        digests = json.loads(raw)
+        if not isinstance(digests, dict) or set(digests) != {"txt", "docx", "json"}:
+            raise ValueError("Invalid export checksum manifest")
+        for ext, digest in digests.items():
+            require_digest(prefix + "transcript." + ext, digest)
+
     exports = {}
     for key, owner, stage, generation, digest in checkpoints:
         prefix = f"users/{owner}/jobs/{key}/attempts/{generation}/"
@@ -146,6 +164,8 @@ def verify(source):
             value = json.loads((base / path).read_bytes())["value"]
             if stage == "prepare":
                 require_digest(prefix + "prepared.wav", value["digest"])
+                if "original_digest" in value:
+                    require_digest(prefix + "original.wav", value["original_digest"])
             else:
                 folder = value["folder"]
                 for ext in ("json", "txt", "docx"):

@@ -167,21 +167,23 @@ class AudioWorkspace:
         except (sqlite3.Error, JobRejected):
             return 0
 
-    def _manual_results(self):
+    def _manual_folders(self):
         outputs = self._folder("results")
         if not outputs.exists():
             return
         with os.scandir(outputs) as entries:
             for entry in entries:
-                candidate = outputs / entry.name
-                if candidate.name.endswith(".pending"):
-                    continue
-                try:
-                    file = private_path(candidate / "transcript.json")
-                    if file.is_file() and file.stat().st_size <= MAX_SESSION_EXPORT:
-                        yield candidate.name
-                except (Denied, FileNotFoundError):
-                    continue
+                if not entry.name.endswith(".pending"):
+                    yield outputs / entry.name
+
+    def _manual_results(self):
+        for candidate in self._manual_folders():
+            try:
+                file = private_path(candidate / "transcript.json")
+                if file.is_file() and file.stat().st_size <= MAX_SESSION_EXPORT:
+                    yield candidate.name
+            except (Denied, FileNotFoundError):
+                continue
 
     def result_count(self):
         return self.job_count(completed_only=True) + sum(1 for _ in self._manual_results())
@@ -212,8 +214,12 @@ class AudioWorkspace:
     def save(self, reference, dialogue, *, revision_id=None):
         self._file(reference, "json")
         if revision_id is not None:
-            saved = next((name for name in self._manual_results() if name.endswith("_" + revision_id)), None)
-            if saved is not None:
+            # A damaged or missing JSON must not hide an already published revision.
+            matches = [p.name for p in self._manual_folders() if p.name.endswith("_" + revision_id)]
+            if len(matches) > 1:
+                raise ValueError("Найдены дубликаты сохранённой версии.")
+            if matches:
+                saved = matches[0]
                 from zipfile import BadZipFile
                 text = plain_text(dialogue)
                 try:
@@ -236,9 +242,55 @@ class AudioWorkspace:
                                  revision_id=revision_id)
         return self._reference(paths)
 
+    @staticmethod
+    def _digest(value):
+        if not isinstance(value, str) or len(value) != 64:
+            raise ValueError("Повреждены контрольные суммы версии.")
+        return value
+
+    def _expected_digest(self, reference, extension, folder):
+        if ID.fullmatch(reference):
+            job = self.queue.get(self.access.identity, reference)
+            generation, name = json.loads(job.result)
+            with self.access.accounts.connection() as db:
+                row = db.execute("SELECT generation,digest FROM audio_checkpoints WHERE job=? AND stage='export'",
+                                 (job.id,)).fetchone()
+            if row is None or row[0] != generation:
+                raise ValueError("Не найдена контрольная точка экспорта.")
+            path = private_path(self.queue.attempt_root(job, generation) / "export.json")
+            with path.open("rb") as stream:
+                raw = stream.read(1024 * 1024 + 1)
+            if len(raw) > 1024 * 1024 or sha256(raw).hexdigest() != row[1]:
+                raise ValueError("Повреждена контрольная точка экспорта.")
+            checkpoint = json.loads(raw)
+            if (checkpoint["context"]["owner"] != job.owner or checkpoint["context"]["job"] != job.id
+                    or checkpoint["stage"] != "export" or checkpoint["value"]["folder"] != name):
+                raise ValueError("Неверная связь экспорта с заданием.")
+            return self._digest(checkpoint["value"]["digests"][extension])
+        manifest = private_path(folder / "transcript.sha256.json")
+        if manifest.is_file():
+            with manifest.open("rb") as stream:
+                raw = stream.read(1025)
+            if len(raw) > 1024:
+                raise ValueError("Повреждены контрольные суммы версии.")
+            digests = json.loads(raw)
+            if not isinstance(digests, dict) or set(digests) != set(FORMATS):
+                raise ValueError("Повреждены контрольные суммы версии.")
+            return self._digest(digests[extension])
+        # Prior releases kept a checksum only for edited DOCX files.
+        legacy = private_path(folder / "transcript.docx.sha256")
+        if extension == "docx" and legacy.is_file():
+            with legacy.open("rb") as stream:
+                return stream.read(65).decode("ascii")
+        return None
+
     def read(self, reference, extension):
-        with self._file(reference, extension).open("rb") as handle:
+        path = self._file(reference, extension)
+        with path.open("rb") as handle:
             payload = handle.read(MAX_SESSION_EXPORT + 1)
         if len(payload) > MAX_SESSION_EXPORT:
             forbid()
+        expected = self._expected_digest(reference, extension, path.parent)
+        if expected is not None and sha256(payload).hexdigest() != expected:
+            raise ValueError("Сохранённая версия повреждена.")
         return payload

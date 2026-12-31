@@ -1,5 +1,6 @@
 """Optional filters on private mono PCM. Model inputs and upload bytes remain separate."""
 from dataclasses import dataclass
+from functools import lru_cache
 from io import BytesIO
 from math import isfinite, sqrt
 from pathlib import Path
@@ -11,7 +12,7 @@ import soundfile as sf
 
 from src.access import private_path
 from src.audio_checkpoint import checksum
-from src.audio_processor import SUPPORTED, ffmpeg_path
+from src.audio_processor import SUPPORTED, check_pcm_header, ffmpeg_path
 from src.child_environment import child_environment
 from src.storage_space import DEFAULT_RESERVE, Requirement, check_space
 
@@ -65,6 +66,33 @@ class AudioInfo:
         return self.rms < 0.01  # -40 dBFS
 
 
+@lru_cache(maxsize=4)
+def _available_filters(executable, modified, size):
+    result = subprocess.run([executable, "-nostdin", "-hide_banner", "-filters"],
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            env=child_environment("ffmpeg"), timeout=10, check=True)
+    return {parts[1] for line in result.stdout.decode("ascii", "replace").splitlines()
+            if len(parts := line.split()) >= 3 and parts[2] == "A->A"}
+
+
+def filters_available(options):
+    if not options.enabled:
+        return True
+    required = {"alimiter"}
+    if options.noise:
+        required.update(("afftdn", "apad", "atrim"))
+    if options.highpass:
+        required.add("highpass")
+    if options.normalize:
+        required.add("volume")
+    try:
+        executable = ffmpeg_path()
+        info = Path(executable).stat()
+        return required <= _available_filters(executable, info.st_mtime_ns, info.st_size)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return False
+
+
 def _ffmpeg():
     return [ffmpeg_path(), "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror",
             "-max_alloc", str(64 * 1024**2), "-threads", "1", "-filter_threads", "1",
@@ -113,6 +141,7 @@ def _frames(source, max_duration):
                 or info.samplerate != RATE or not 0 < info.frames <= max_duration * RATE
                 or not 44 <= size - 2 * info.frames <= MAX_HEADER):
             raise ValueError
+        check_pcm_header(source, info.frames)
         return info.frames
     except (OSError, RuntimeError, ValueError):
         raise ValueError("Ожидается непустая дорожка WAV PCM 16 бит, моно, 16 кГц.") from None

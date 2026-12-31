@@ -63,7 +63,7 @@ def prune(accounts, *, days=7, apply=False, clock=time):
                     if not private_path(folder).is_dir():
                         continue
                     for candidate in folder.iterdir():
-                        if not re.fullmatch(r"audio_[0-9a-f]{32}\.wav",candidate.name):
+                        if not re.fullmatch(r"audio_[0-9a-f]{32}\.wav", candidate.name):
                             continue
                         entry=private_path(candidate)
                         if entry.is_file() and entry.stat().st_mtime<cutoff:

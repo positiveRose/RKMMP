@@ -134,3 +134,14 @@ def test_bad_word_order_preserves_complete_asr_text(decode, second):
     assert result["segments"][0]["words"] == []
     assert result["diagnostics"][0]["code"] == "word_order_invalid"
     assert len(result["raw_segments"][0]["words"]) == 2
+
+def test_automatic_language_on_digital_silence(tmp_path):
+    import soundfile as sf
+    from config import Settings
+    from src.transcription import transcribe
+
+    path = tmp_path / "silence.wav"
+    sf.write(path, [0.0] * 16000, 16000)
+    result = transcribe(path, Settings(language=None), "cpu")
+    assert result["language"] == "und" and result["skipped"] == "digital_silence"
+    assert result["segments"] == []

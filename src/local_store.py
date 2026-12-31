@@ -108,15 +108,26 @@ class LocalStore:
         return job
 
     def recording(self, ref, dialogue):
+        media = self.recording_info(ref, dialogue)
+        if media is None:
+            return None
+        path, digest = media
+        if checksum(path) != digest:
+            raise ValueError("Запись повреждена")
+        return path
+
+    def recording_info(self, ref, dialogue):
         job = self.job(ref, dialogue)
         if job is None:
             return None
         source = self.audio.queue.input_file(job)
         if not source.is_file():
             return None
-        if source.stat().st_size > self.audio.queue.limits.upload_mib * 1024**2 or checksum(source) != job.digest:
+        if source.stat().st_size > self.audio.queue.limits.upload_mib * 1024**2:
             raise ValueError("Запись повреждена")
         if source.suffix == ".mkv":
+            if checksum(source) != job.digest:
+                raise ValueError("Запись повреждена")
             # Browsers may not decode Matroska. Use the verified PCM checkpoint.
             with self.access.accounts.connection() as db:
                 rows = db.execute("SELECT generation,digest FROM audio_checkpoints WHERE job=? AND stage='prepare'",
@@ -135,10 +146,10 @@ class LocalStore:
                 digest = value["original_digest"]
             else:
                 digest = value["digest"]
-            if checksum(pcm) != digest:
+            if pcm.stat().st_size > job.duration_limit * 32000 + 4096:
                 raise ValueError("Запись повреждена")
-            return pcm
-        return source
+            return pcm, digest
+        return source, job.digest
 
     def publish(self, ref, dialogue, rev):
         job = self.job(ref, self.audio.result(ref))

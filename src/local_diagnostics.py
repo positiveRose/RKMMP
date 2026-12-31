@@ -135,7 +135,7 @@ def storage(store):
                 category = "Исходные записи"
             elif path.name == "transcript.json":
                 category = "Расшифровки"
-            elif path.name in ("transcript.txt", "transcript.docx", "transcript.docx.sha256"):
+            elif path.name in ("transcript.txt", "transcript.docx", "transcript.docx.sha256", "transcript.sha256.json"):
                 category = "Экспорты"
             else:
                 category = "Временные файлы и контрольные точки"

@@ -179,3 +179,88 @@ def test_abort_cleans_partial_output(tmp_path, monkeypatch, failure):
     with pytest.raises(error):
         enhance(source, tmp_path / "out.wav", Enhancement(12), runner=fail)
     assert list(tmp_path.iterdir()) == [source]
+
+
+@pytest.mark.parametrize("channels", [2, 6])
+def test_multichannel_preserves_distinct_speech_band_signals(tmp_path, channels):
+    rate = 48000
+    t = np.arange(rate * 2) / rate
+    frequencies = [440, 620, 830, 35, 1010, 1300][:channels]
+    signal = np.column_stack([.08 * np.sin(2 * np.pi * f * t) for f in frequencies])
+    path = tmp_path / "multichannel.wav"
+    sf.write(path, signal, rate, subtype="PCM_16")
+    original = checksum(path)
+    pcm, duration = prepare_audio(path, tmp_path / "work", max_duration=3)
+    samples, sr = sf.read(pcm)
+    assert sr == RATE and len(samples) == RATE * 2 and duration == 2
+    for i, freq in enumerate(frequencies):
+        if i != 3:  # FFmpeg's normal 5.1 downmix excludes LFE.
+            tone = np.sin(2 * np.pi * freq * np.arange(len(samples)) / sr)
+            assert np.dot(samples, tone) / len(samples) > .003
+    assert checksum(path) == original
+
+def test_video_leading_silence_preserves_media_timeline(tmp_path):
+    video = tmp_path / "delayed.mp4"
+    subprocess.run([ffmpeg_path(), "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i",
+                    "color=black:s=64x64:r=10:d=3", "-itsoffset", "1", "-f", "lavfi", "-i",
+                    "sine=frequency=600:sample_rate=48000:duration=2", "-c:v", "mpeg4", "-c:a", "aac",
+                    str(video)], check=True, timeout=15, env=child_environment("ffmpeg"))
+    pcm, duration = prepare_audio(video, tmp_path, max_duration=4)
+    signal, rate = sf.read(pcm)
+    assert rate == RATE and abs(duration - 3) < 0.025
+    assert np.max(abs(signal[:int(0.95 * rate)])) < .001
+    assert np.max(abs(signal[int(1.05 * rate):])) > .05
+    cleaned = enhance(pcm, tmp_path / "filtered.wav", Enhancement(12))
+    processed, rate = sf.read(cleaned)
+    assert len(signal) == len(processed)
+    assert np.argmax(abs(processed) > .02) == pytest.approx(np.argmax(abs(signal) > .02), abs=160)
+
+def test_missing_filters_only_block_requested_processing(monkeypatch, tmp_path):
+    from src.audio_enhancement import filters_available
+
+    tool = tmp_path / "limited.exe"
+    tool.write_bytes(b"synthetic")
+    monkeypatch.setenv("FFMPEG_PATH", str(tool))
+
+    def filters(args, **kwargs):
+        assert args[-1] == "-filters" and kwargs["timeout"] == 10
+        return subprocess.CompletedProcess(args, 0, stdout=b" ... alimiter A->A\n ... highpass A->A\n")
+
+    monkeypatch.setattr("src.audio_enhancement.subprocess.run", filters)
+    assert filters_available(Enhancement(highpass=True))
+    assert not filters_available(Enhancement(noise=12))
+    assert not filters_available(Enhancement(normalize=True))
+    tool.unlink()
+    assert not filters_available(Enhancement(highpass=True))
+    assert filters_available(Enhancement())
+
+@pytest.mark.parametrize("damage", ["unfinished", "short_data", "short_riff"])
+def test_unfinished_pcm_is_not_published(tmp_path, damage):
+    source = wav(tmp_path, np.full(RATE, 0.1))
+    target = tmp_path / "clean.wav"
+    payload = bytearray(source.read_bytes())
+    data_size = payload.index(b"data") + 4
+    if damage == "unfinished":
+        payload[4:8] = payload[data_size:data_size + 4] = b"\xff" * 4
+    elif damage == "short_data":
+        payload[data_size:data_size + 4] = (2 * RATE + 2).to_bytes(4, "little")
+    else:
+        payload[4:8] = (len(payload) - 10).to_bytes(4, "little")
+
+    def incomplete(command, **kwargs):
+        Path(command[-1]).write_bytes(payload)
+        return subprocess.CompletedProcess(command, 0)
+
+    with pytest.raises(ValueError):
+        enhance(source, target, Enhancement(12), runner=incomplete)
+    assert not target.exists()
+    with pytest.raises(ValueError):
+        prepare_audio(source, tmp_path, max_duration=1, runner=incomplete)
+    assert list(tmp_path.iterdir()) == [source]
+
+def test_local_decoder_rejects_truncated_source(tmp_path):
+    source = wav(tmp_path, np.full(RATE, 0.1))
+    source.write_bytes(source.read_bytes()[:-2])
+    with pytest.raises(ValueError):
+        prepare_audio(source, tmp_path, max_duration=1)
+    assert list(tmp_path.iterdir()) == [source]

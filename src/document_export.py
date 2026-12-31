@@ -57,6 +57,7 @@ def export_documents(dialogue: Dialogue, output_dir: Path, *, max_bytes=None, re
     staged.mkdir(exist_ok=False)
     paths = {ext: staged / f'transcript.{ext}' for ext in ('docx', 'txt', 'json')}
     digest_path = staged / "transcript.docx.sha256"
+    manifest = staged / "transcript.sha256.json"
     try:
         paths['txt'].write_text(text, encoding='utf-8')
         paths['json'].write_text(json.dumps(dialogue.to_dict(), ensure_ascii=False, indent=2, allow_nan=False), encoding='utf-8')
@@ -73,8 +74,15 @@ def export_documents(dialogue: Dialogue, output_dir: Path, *, max_bytes=None, re
             # a large archive as an imported knowledge-base document.
             with paths["docx"].open("rb") as stream:
                 digest_path.write_text(file_digest(stream, "sha256").hexdigest(), encoding="ascii")
+        if max_bytes is not None:
+            digests = {}
+            for ext, path in paths.items():
+                with path.open("rb") as stream:
+                    digests[ext] = file_digest(stream, "sha256").hexdigest()
+            manifest.write_text(json.dumps(digests, sort_keys=True), encoding="ascii")
         staged.rename(folder)
     except BaseException:
+        manifest.unlink(missing_ok=True)
         digest_path.unlink(missing_ok=True)
         for path in paths.values():
             path.unlink(missing_ok=True)

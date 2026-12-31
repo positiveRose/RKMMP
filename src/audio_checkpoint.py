@@ -92,6 +92,8 @@ class Execution:
                 versions[package] = None
         self.context = dict(version=FORMAT_VERSION, owner=job.owner, job=job.id, input=job.digest,
                             settings=job.settings, duration_limit=job.duration_limit, versions=versions)
+        if job.suffix in (".mp4", ".mkv"):
+            self.context["media_timeline_revision"] = 1
         settings = json.loads(job.settings)
         if any(settings.get(k) for k in ("noise_reduction", "normalize_volume", "remove_hum")):
             self.context["enhancement_revision"] = 1

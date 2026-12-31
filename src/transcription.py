@@ -29,7 +29,7 @@ def transcribe(audio_path, settings, device):
         raise ValueError('Транскрибация принимает подготовленный mono WAV 16 кГц.')
     duration = len(samples) / rate
     if not samples.any():
-        return {'segments': [], 'language': settings.language, 'device': 'not_used',
+        return {'segments': [], 'language': settings.language or 'und', 'device': 'not_used',
                 'compute_type': 'not_used', 'skipped': 'digital_silence'}
     from src.runtime import configure_cuda_dlls
     configure_cuda_dlls()

@@ -370,7 +370,7 @@ def test_local_generation_rejects_revoked_access_without_document_changes(local,
     assert calls[-1] == revoke
 
 
-@pytest.mark.parametrize("damage", [None, "txt", "docx", "docx.sha256", "legacy", "large"])
+@pytest.mark.parametrize("damage", [None, "txt", "docx", "docx.sha256", "legacy", "large", "missing_json", "oversize_json"])
 def test_publish_failure_retains_draft_and_retry_does_not_duplicate(local, monkeypatch, damage):
     from contextlib import contextmanager
     import sqlite3
@@ -396,9 +396,22 @@ def test_publish_failure_retains_draft_and_retry_does_not_duplicate(local, monke
     result = next(name for name in local.audio.completed() if name != ref)
     if damage == "legacy":
         (local.access.directory() / "results" / result / "transcript.docx.sha256").unlink()
+        (local.access.directory() / "results" / result / "transcript.sha256.json").unlink()
     elif damage == "large":
         # Model a tight import limit without allocating multi-megabyte fixtures.
         monkeypatch.setattr("src.rag.documents.MAX_EXPANDED", 1)
+    elif damage in ("missing_json", "oversize_json"):
+        target = local.access.directory() / "results" / result / "transcript.json"
+        if damage == "missing_json":
+            target.unlink()
+        else:
+            with target.open("r+b") as stream:
+                stream.truncate(24 * 1024**2 + 1)
+        with pytest.raises(ValueError):
+            local.publish(ref, dialogue, rev)
+        assert local.draft(ref) == (rev, draft)
+        assert len(list(target.parent.parent.iterdir())) == 2
+        return
     elif damage:
         (local.access.directory() / "results" / result / ("transcript." + damage)).write_bytes(b"truncated")
         with pytest.raises(ValueError):
@@ -427,3 +440,44 @@ def test_publish_failure_before_export_preserves_original(local, monkeypatch):
     assert local.draft(ref) == (rev, draft)
     assert local.audio.result_count() == 1
     assert local.audio.result(ref).segments[0].text == "Исходный"
+
+def test_missing_default_browser_allows_retry(monkeypatch, capsys):
+    from types import SimpleNamespace
+    from src.local_runtime import Services
+
+    gate = LocalSession(None)
+    service = SimpleNamespace(session=gate)
+    calls = []
+
+    def launch(url, new):
+        calls.append(url)
+        if len(calls) == 1:
+            raise OSError("Unavailable")
+        return True
+
+    monkeypatch.setattr("src.local_runtime.webbrowser.open", launch)
+    Services.open_browser(service)
+    message = capsys.readouterr().out
+    assert "Enter" in message and gate.ticket not in message
+    Services.open_browser(service)
+    assert len(calls) == 2 and calls[0] != calls[1]
+    assert gate.redeem(calls[0].split("#")[1].encode()) is None
+    assert gate.redeem(calls[1].split("#")[1].encode())
+
+def test_missing_ffmpeg_disables_preview(monkeypatch):
+    from streamlit.testing.v1 import AppTest
+
+    monkeypatch.setattr("src.local_ui.ffmpeg_path", lambda: "absent-ffmpeg.exe")
+    app = AppTest.from_string("""
+from types import SimpleNamespace
+import streamlit as st
+from src.local_ui import Site
+from src.local_session import LocalSession
+ui = SimpleNamespace(state=st.session_state, services=SimpleNamespace(session=LocalSession(None)),
+                     audio=SimpleNamespace(queue=SimpleNamespace(limits=SimpleNamespace(duration=3600))))
+Site.sound_options(ui, SimpleNamespace(file_id="synthetic", name="a.wav"))
+""")
+    app.run()
+    assert not app.exception
+    assert any("FFmpeg не найден" in w.value for w in app.warning)
+    assert next(b for b in app.button if b.label == "Прослушать фрагмент").disabled

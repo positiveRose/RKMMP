@@ -1,5 +1,8 @@
 """Single-owner ASGI boundary for the local Streamlit app."""
+from hashlib import file_digest
 from hmac import compare_digest
+import os
+import re
 import sqlite3
 from starlette.concurrency import run_in_threadpool
 import secrets
@@ -7,7 +10,7 @@ from threading import Lock
 from time import monotonic
 
 from starlette.requests import Request
-from starlette.responses import FileResponse, HTMLResponse, RedirectResponse, Response
+from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 from src.access import ID, private_path
 from src.audio_checkpoint import checksum
@@ -33,6 +36,102 @@ if (ticket) {
   }).catch(() => document.getElementById("status").textContent = "Не удалось подключиться. Повторите вход.");
 }
 </script></body></html>"""
+
+
+class RecordingResponse(Response):
+    """Verify and stream the same open file, including for browser byte ranges."""
+
+    def __init__(self, path, digest, limit, media_type):
+        super().__init__(media_type=media_type, headers={
+            "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
+            "Cross-Origin-Resource-Policy": "same-origin", "Cache-Control": "no-store",
+            "Accept-Ranges": "bytes"})
+        self.path, self.digest, self.limit = path, digest, limit
+
+    def verify(self, file):
+        size = os.fstat(file.fileno()).st_size
+        if size > self.limit or file_digest(file, "sha256").hexdigest() != self.digest:
+            raise ValueError("Запись повреждена")
+        return size
+
+    def waveform(self):
+        """Bounded PCM peaks, computed only for the authorized recording on request."""
+        import numpy as np
+        import soundfile as sf
+
+        with self.path.open("rb") as file:
+            self.verify(file)
+            file.seek(0)
+            with sf.SoundFile(file) as sound:
+                if (sound.format != "WAV" or sound.channels not in (1, 2)
+                        or not 0 < sound.frames <= 14400 * 48000 or not 0 < sound.samplerate <= 48000
+                        or sound.frames > 14400 * sound.samplerate):
+                    return None
+                count = min(512, sound.frames)
+                peaks = []
+                for i in range(count):
+                    remaining = (i + 1) * sound.frames // count - i * sound.frames // count
+                    peak = 0.0
+                    while remaining:
+                        take = min(remaining, 65536)
+                        block = sound.read(take, dtype="float32")
+                        if len(block) != take:
+                            raise ValueError("Повреждена звуковая дорожка.")
+                        peak = max(peak, float(np.max(np.abs(block))))
+                        remaining -= take
+                    if not np.isfinite(peak):
+                        raise ValueError("Недоступна звуковая волна.")
+                    peaks.append(round(min(peak, 1.0), 4))
+        return peaks
+
+    @staticmethod
+    def bounds(value, size):
+        if value is None:
+            return 0, size
+        match = re.fullmatch(r"bytes=([0-9]{0,20})-([0-9]{0,20})", value.strip())
+        if not match or not any(match.groups()):
+            raise ValueError
+        left, right = match.groups()
+        start = int(left) if left else max(0, size - int(right))
+        stop = min(size, int(right) + 1) if left and right else size
+        if start >= stop:
+            raise ValueError
+        return start, stop
+
+    async def __call__(self, scope, receive, send):
+        try:
+            file = await run_in_threadpool(self.path.open, "rb")
+        except OSError:
+            return await Response(status_code=404, headers={"Cache-Control": "no-store"})(scope, receive, send)
+        with file:
+            try:
+                size = await run_in_threadpool(self.verify, file)
+            except (OSError, ValueError):
+                return await Response(status_code=404, headers={"Cache-Control": "no-store"})(scope, receive, send)
+            headers = Request(scope).headers
+            # This private response has no validators, so If-Range cannot match.
+            ranges = [] if "if-range" in headers else headers.getlist("range")
+            try:
+                start, stop = self.bounds(",".join(ranges) if ranges else None, size)
+            except ValueError:
+                self.headers["Content-Range"] = f"bytes */{size}"
+                self.status_code = 416
+                return await super().__call__(scope, receive, send)
+            if ranges:
+                self.status_code = 206
+                self.headers["Content-Range"] = f"bytes {start}-{stop - 1}/{size}"
+            self.headers["Content-Length"] = str(stop - start)
+            await send({"type": "http.response.start", "status": self.status_code, "headers": self.raw_headers})
+            if scope["method"] == "HEAD" or stop == start:
+                return await send({"type": "http.response.body", "body": b""})
+            file.seek(start)
+            remaining = stop - start
+            while remaining:
+                chunk = await run_in_threadpool(file.read, min(64 * 1024, remaining))
+                if not chunk:
+                    raise ConnectionAbortedError("Recording truncated")
+                remaining -= len(chunk)
+                await send({"type": "http.response.body", "body": chunk, "more_body": bool(remaining)})
 
 
 class LocalSession:
@@ -76,17 +175,38 @@ class LocalSession:
         try:
             self.store.renew()
             data = self.store.audio.result(key)
-            source = self.store.recording(key, data)
-            if source and cleaned:
+            media = self.store.recording_info(key, data)
+            if not media:
+                return Response(status_code=404)
+            source, digest = media
+            job = self.store.job(key, data)
+            limit = self.store.audio.queue.limits.upload_mib * 1024**2
+            if cleaned:
+                if checksum(source) != digest:
+                    return Response(status_code=404)
                 source = self.cleaned(key, data)
-            if source is None or source.suffix not in SUPPORTED:
+                if source is None:
+                    return Response(status_code=404)
+                digest = data.metadata["enhancement"]["sha256"]
+            if cleaned or source != self.store.audio.queue.input_file(job):
+                limit = job.duration_limit * 32000 + 4096
+            if source.suffix not in SUPPORTED:
                 return Response(status_code=404)
             mime = {".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".mp4": "video/mp4"}
-            return FileResponse(source, media_type=mime.get(source.suffix, "audio/" + source.suffix[1:]),
-                                headers={"X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
-                                         "Cross-Origin-Resource-Policy": "same-origin"})
+            return RecordingResponse(source, digest, limit, mime.get(source.suffix, "audio/" + source.suffix[1:]))
         except (OSError, ValueError, RuntimeError, sqlite3.Error, KeyError, TypeError):
             return Response(status_code=404)
+
+    def waveforms(self, key, *, cleaned):
+        result = {}
+        for track in (["recording", "cleaned"] if cleaned else ["recording"]):
+            media = self.recording(key, cleaned=track == "cleaned")
+            if isinstance(media, RecordingResponse) and media.path.suffix == ".wav":
+                peaks = media.waveform()
+                if peaks:
+                    result[track] = peaks
+        self.store.access.principal()
+        return result
 
     def cleaned(self, key, dialogue):
         import json
@@ -114,12 +234,17 @@ class LocalSession:
                 or checkpoint["value"]["digest"] != details["sha256"]):
             return None
         path = private_path(folder / "prepared.wav")
-        if path.stat().st_size > job.duration_limit * 32000 + 4096 or checksum(path) != details["sha256"]:
+        if path.stat().st_size > job.duration_limit * 32000 + 4096:
             return None
         return path
 
     def media_sender(self, session, send):
         async def checked(message):
+            if self.store is not None:
+                try:
+                    await run_in_threadpool(self.store.access.principal)
+                except (OSError, sqlite3.Error):
+                    raise ConnectionAbortedError("Local access revoked") from None
             if not self.valid(session):
                 # Stop the transfer instead of returning a truncated successful response.
                 raise ConnectionAbortedError("Local session expired")
@@ -188,6 +313,6 @@ class LocalSession:
                                            "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'",
                 "Referrer-Policy": "no-referrer"})
         response.headers["Cache-Control"] = "no-store"
-        if isinstance(response, FileResponse):
+        if isinstance(response, RecordingResponse):
             send = self.media_sender(request.cookies.get(COOKIE), send)
         await response(scope, receive, send)
