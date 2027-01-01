@@ -300,6 +300,33 @@ def test_streamlit_rejects_stale_document_actions(monkeypatch, ui_rag_db, operat
     assert not calls
     assert any("измен" in msg.value.lower() for msg in old.warning)
     assert len(store.versions(original.id)) == 2
+    if operation == "search":
+        assert not any(b.label == "Найти" for b in old.button)
+        old.run()
+        assert not calls
+        next(b for b in old.button if b.label == "Подтвердить список документов").click().run()
+        assert not calls
+        old.text_input[0].set_value("schedule")
+        next(b for b in old.button if b.label == "Найти").click().run()
+        assert len(calls) == 1
+        assert calls[0]["expected_snapshot"] == store.current_snapshot()
+    if operation == "delete":
+        old.selectbox[0].set_value(original.id)
+        next(b for b in old.button if b.label == "Удалить выбранный документ").click().run()
+        assert store.documents() == (updated,)
+        fresh.selectbox[0].set_value(original.id)
+        fresh.file_uploader[0].clear().upload("original.txt", b"third revision of the schedule", "text/plain")
+        next(b for b in fresh.button if b.label == "Индексировать").click().run()
+        third, = store.documents()
+        assert third.version != updated.version
+        next(b for b in old.button if b.label == "Подтвердить список документов").click().run()
+        assert store.documents() == (third,)
+        assert any("измен" in msg.value.lower() for msg in old.warning)
+        next(b for b in old.button if b.label == "Подтвердить список документов").click().run()
+        assert store.documents() == (third,)
+        old.selectbox[0].set_value(original.id)
+        next(b for b in old.button if b.label == "Удалить выбранный документ").click().run()
+        assert not store.documents()
 
 
 def test_streamlit_search_rerun_and_delete(tmp_path, monkeypatch, ui_rag_db):

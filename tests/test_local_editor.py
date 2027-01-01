@@ -255,7 +255,7 @@ def test_uncertainty_and_overlaps_follow_the_selected_interval(dialogue):
     assert materialize(dialogue, merge(dialogue, draft, 0, "A")).segments[0].uncertain
 
 
-def test_speaker_filter_after_edit_and_reindex(workspace, dialogue):
+def test_speaker_filter_after_edit_and_reindex(workspace, dialogue, monkeypatch):
     from config import Settings
     from src.rag.search import SearchFilter
 
@@ -309,10 +309,32 @@ edit(ui, ref, store.audio.result(ref), True)
     assert any("измен" in msg.value.lower() for msg in old_tab.warning)
     assert hits("B") and not hits("A")
 
+    assert next(b for b in old_tab.button if b.label == "Добавить в базу знаний").disabled
+    old_tab.run()
+    assert not old_tab.exception
+    assert store.rag.documents() == (current,)
+    assert hits("B") and not hits("A")
+    next(b for b in old_tab.button if b.label == "Подтвердить проверку источника").click().run()
+    assert store.rag.documents() == (current,)
     next(b for b in old_tab.button if b.label == "Добавить в базу знаний").click().run()
     assert not old_tab.exception
     assert store.source(store.rag.documents()[0]) == key
     assert hits("A") and not hits("B")
+    original_index = store.index
+
+    def change_after_write(ref, **kwargs):
+        result = original_index(ref, **kwargs)
+        original_index(saved)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "index", change_after_write)
+        next(b for b in old_tab.button if b.label == "Добавить в базу знаний").click().run()
+    assert store.rag.documents() == (current,)
+    next(b for b in old_tab.button if b.label == "Добавить в базу знаний").click().run()
+    assert store.rag.documents() == (current,)
+    assert not old_tab.exception
+    assert any("измен" in msg.value.lower() for msg in old_tab.warning)
 
 
 def test_export_preserves_short_utterances_and_overlap_without_inferred_speaker(tmp_path):

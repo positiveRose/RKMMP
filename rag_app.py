@@ -56,10 +56,15 @@ def app():
                                       max_upload_size=MAX_FILE // 1024**2)
             put = st.form_submit_button("Индексировать")
             delete = st.form_submit_button("Удалить выбранный документ", disabled=not docs)
+        if stale and (put or delete):
+            st.session_state["document_conflict"] = True
+        if st.session_state.get("document_conflict"):
+            st.warning("Список документов изменился. Проверьте текущие версии перед повторным действием.")
+            if st.button("Подтвердить список документов") and not stale:
+                st.session_state.pop("document_conflict")
+                st.rerun()
+            return
         try:
-            if stale and (put or delete):
-                st.warning("Список документов изменился. Проверьте версии и повторите действие.")
-                return
             if put and upload is not None:
                 with observe("import"):
                     _, outcome = store.put(upload.name, upload.getvalue(), target,
@@ -125,7 +130,8 @@ def app():
         with correlation():
             st.session_state.pop("search_result", None)
             if stale:
-                st.warning("Список документов изменился. Проверьте источники и повторите поиск.")
+                st.session_state["document_conflict"] = True
+                st.rerun()
             elif not query.strip():
                 st.info("Введите вопрос.")
             else:

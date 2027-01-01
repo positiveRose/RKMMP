@@ -373,7 +373,16 @@ def _actions(ui, ref, data, draft):
     if offered_ref != ref:
         offered = ui.store.rag.snapshot()
         ui.state.editor_index_offer = (ref, offered)
-    if index.button("Добавить в базу знаний", disabled=editing or bool(draft.changes) or draft.failed):
+        ui.state.pop("editor_index_conflict", None)
+    conflict = ui.state.get("editor_index_conflict") == ref
+    if conflict:
+        index.warning("База знаний изменилась. Проверьте текущий источник в разделе «Документы». "
+                      "Повторное добавление заменит текущую версию в поиске.")
+        if index.button("Подтвердить проверку источника"):
+            ui.state.pop("editor_index_conflict")
+            st.rerun()
+    can_index = not (editing or draft.changes or draft.failed or conflict)
+    if index.button("Добавить в базу знаний", disabled=not can_index) and can_index:
         from src.rag.documents import MAX_FILE
         if len(ui.audio.read(ref, "json")) > MAX_FILE:
             st.warning("Для индексации нужен JSON до 8 МиБ. Экспорт по-прежнему доступен.")
@@ -383,10 +392,12 @@ def _actions(ui, ref, data, draft):
                 doc, outcome = ui.store.index(ref, expected_snapshot=offered)
         except IndexChanged:
             ui.state.editor_index_offer = (ref, ui.store.rag.snapshot())
-            st.warning("База знаний изменилась. Проверьте текущий источник в разделе «Документы». "
-                       "Повторное добавление заменит текущую версию в поиске.")
-            return
-        ui.state.editor_index_offer = (ref, ui.store.rag.snapshot())
+            ui.state.editor_index_conflict = ref
+            st.rerun()
+        # Only the committed version is known here. A fresh read can include a concurrent update.
+        indexed = dict(offered)
+        indexed[doc.id] = doc.version
+        ui.state.editor_index_offer = (ref, sorted(indexed.items()))
         ui.state.notice = {"added": "Расшифровка добавлена.", "updated": "Индекс обновлён.",
                            "duplicate": "Эта версия уже в базе знаний."}[outcome]
         ui.state["document_scope"] = doc.id
