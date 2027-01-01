@@ -11,16 +11,13 @@ from src.access import Access, Accounts, Denied, ID, Identity, private_path, pri
 from src.audio_checkpoint import checksum, write_atomic
 from src.audio_processor import MEDIA_TIMELINE_REVISION
 from src.local_history import History
+from src.rag.store import IndexChanged
 from src.workspaces import AudioWorkspace, RagWorkspace
 
 ISSUER = "https://local.rkmmp.invalid"
 MODELS = ("tiny", "base", "small", "medium", "large-v3", "turbo")
 METHODS = ("BM25", "Dense", "Hybrid")
 PROVIDERS = ("Поиск без генерации", "Локальная модель", "DeepSeek")
-
-
-class IndexChanged(ValueError):
-    """The document list changed after the editor offered this action."""
 
 
 class TimelineMismatch(ValueError):
@@ -213,14 +210,16 @@ class LocalStore:
             raise ValueError("Нет исходной записи")
         self.audio.queue.check_storage(len(raw))
         docs = self.rag.documents()
-        if expected_snapshot is not None and self.rag.store.snapshot(docs) != expected_snapshot:
+        snapshot = self.rag.store.snapshot(docs)
+        if expected_snapshot is not None and snapshot != expected_snapshot:
             raise IndexChanged()
         target = next((d for d in docs if d.metadata.get("recording") == job.id), None)
         duplicate = next((d for d in docs if d.file_hash == digest(raw)), None)
         if duplicate and not target:
             target = duplicate
         return self.rag.put("transcript.json", raw, target.id if target else None,
-                            target.version if target else None, recording=(job.id, ref))
+                            target.version if target else None, recording=(job.id, ref),
+                            expected_snapshot=snapshot)
 
     def source(self, doc):
         ref = doc.metadata.get("transcript")

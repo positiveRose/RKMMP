@@ -12,6 +12,10 @@ from src.rag.search import Dense, checked_vectors
 SCHEMA_VERSION = 2
 
 
+class IndexChanged(ValueError):
+    """The displayed index no longer describes the record being updated."""
+
+
 class Store:
     def __init__(self, path, *, guard=None, authorize_write=nullcontext):
         self._authorize_write = authorize_write
@@ -75,15 +79,23 @@ class Store:
             return tuple(self._unpack(row[0]) for row in
                          db.execute("SELECT payload FROM docs ORDER BY id"))
 
-    def put(self, document, *, replace_version=None):
+    def put(self, document, *, replace_version=None, expected_snapshot=None):
         with self._connection(write=True) as db:
+            if expected_snapshot is not None:
+                self._assert_snapshot(db, expected_snapshot)
+            # Attaching a recording to an imported JSON changes its metadata
+            # without changing the (id, file_hash) snapshot.
+            link = document.metadata.get("recording")
+            if link:
+                for (payload,) in db.execute("SELECT payload FROM docs WHERE id != ?", (document.id,)):
+                    if json.loads(payload)["metadata"].get("recording") == link:
+                        raise IndexChanged("Запись уже связана с другим документом")
             duplicate = db.execute("SELECT payload FROM docs WHERE file_hash=?",
                                    (document.file_hash,)).fetchone()
             if duplicate:
                 existing = self._unpack(duplicate[0])
                 if replace_version is not None and existing.id != document.id:
                     raise ValueError("Эти байты уже принадлежат другому документу")
-                link = document.metadata.get("recording")
                 if link:
                     prior_link = existing.metadata.get("recording")
                     if prior_link and prior_link != link:
@@ -122,8 +134,20 @@ class Store:
             db.execute("UPDATE docs SET payload=? WHERE id=?",
                        (json.dumps(asdict(updated), ensure_ascii=False), document_id))
 
-    def delete(self, document_id, version):
+    @staticmethod
+    def _archive_snapshot(db):
+        return db.execute("SELECT document_id,version FROM document_versions "
+                          "ORDER BY document_id,version").fetchall()
+
+    def archive_snapshot(self):
+        with self._connection() as db:
+            return self._archive_snapshot(db)
+
+    def delete(self, document_id, version, *, expected_archive=None):
         with self._connection(write=True) as db:
+            # The active hash can return to its original value after an update.
+            if expected_archive is not None and self._archive_snapshot(db) != expected_archive:
+                raise IndexChanged("Архив документов изменился")
             removed = db.execute("DELETE FROM docs WHERE id=? AND file_hash=?",
                                  (document_id, version)).rowcount
             if removed:
@@ -229,4 +253,4 @@ class Store:
     def _assert_snapshot(db, snapshot):
         rows = db.execute("SELECT id,file_hash FROM docs ORDER BY id").fetchall()
         if rows != snapshot:
-            raise ValueError("Документы изменились во время индексации")
+            raise IndexChanged("Документы изменились во время индексации")

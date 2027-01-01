@@ -255,6 +255,58 @@ def test_uncertainty_and_overlaps_follow_the_selected_interval(dialogue):
     assert materialize(dialogue, merge(dialogue, draft, 0, "A")).segments[0].uncertain
 
 
+@pytest.mark.parametrize("imported", [False, True])
+def test_first_index_cannot_publish_two_versions_of_one_recording(workspace, dialogue, monkeypatch, imported):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from config import Settings
+    from src.rag.store import IndexChanged
+
+    store, _ = workspace
+    queue = store.audio.queue
+    key = queue.submit(store.access.identity, dialogue.source, b"synthetic", Settings(device="cpu"))
+    job = queue.claim("editor-test")
+    execution = Execution(queue, job, Event())
+    execution.export(lambda: export_documents(dialogue, execution.output))
+    queue.complete(job, *execution.export_reference)
+    changes = split(dialogue, {}, 0, 2, 1.275, "A", "B")
+    saved = store.publish(key, materialize(dialogue, changes), store.save_draft(key, 0, changes))
+
+    if imported:
+        store.rag.put("transcript.json", store.audio.read(key, "json"))
+    snapshot = store.rag.snapshot()
+    barrier = Barrier(2, timeout=10)
+    first_done = Event()
+    put = store.rag.put
+
+    def synchronized_put(*args, **kwargs):
+        barrier.wait()
+        if kwargs["recording"][1] == saved:
+            assert first_done.wait(10)
+            return put(*args, **kwargs)
+        try:
+            return put(*args, **kwargs)
+        finally:
+            first_done.set()
+
+    def index(reference):
+        try:
+            return store.index(reference, expected_snapshot=snapshot)
+        except IndexChanged:
+            return None
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store.rag, "put", synchronized_put)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(index, [key, saved]))
+
+    assert outcomes[0] is not None and outcomes[1] is None
+    current, = store.rag.documents()
+    assert store.source(current) == key
+    assert current.metadata["recording"] == job.id
+
+
 def test_speaker_filter_after_edit_and_reindex(workspace, dialogue, monkeypatch):
     from config import Settings
     from src.rag.search import SearchFilter

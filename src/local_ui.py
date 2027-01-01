@@ -17,6 +17,7 @@ from src.local_diagnostics import packages, probe, resources, storage
 from src.observability import correlation, error_type, observe
 from src.rag.answers import AnswerGenerator
 from src.rag.deepseek import DeepSeek, DeepSeekBackend
+from src.rag.store import IndexChanged
 from src.rag.embeddings import REVISION
 from src.rag.external_budget import Ledger, Policy
 from src.ui_audio import player
@@ -605,21 +606,39 @@ class Site:
         offered = self.state.get("offered_documents")
         snapshot = self.rag.store.snapshot(tuple(docs.values()))
         self.state.offered_documents = snapshot
-        stale = offered is not None and offered != snapshot
+        archive = self.rag.archive_snapshot()
+        offered_archive = self.state.get("offered_archive")
+        self.state.offered_archive = archive
+        stale = offered is not None and (offered != snapshot or offered_archive != archive)
         if stale:
             # A different document can have the same visible label in a second tab.
             self.state.update_target = ""
-            st.warning("База знаний изменилась. Проверьте выбранный документ и подтвердите действие заново.")
+            self.state.document_update_conflict = True
+        conflict = self.state.get("document_update_conflict", False)
+        if conflict:
+            st.warning("База знаний изменилась. Проверьте список и выберите документ заново.")
+            if st.button("Подтвердить список документов") and not stale:
+                self.state.pop("document_update_conflict")
+                st.rerun()
         target = st.selectbox("Документ для обновления", ["", *docs], key="update_target",
                               format_func=lambda k: labels[k] if k else "Новый документ") or None
         upload = st.file_uploader("Файл документа", type=("txt", "docx", "json"), max_upload_size=8)
-        if st.button("Индексировать", type="primary", disabled=upload is None):
-            if stale:
-                return
+        if st.button("Индексировать", type="primary", disabled=upload is None) and not conflict:
             self.audio.queue.check_storage(len(upload.getbuffer()))
-            with observe("import"):
-                _, outcome = self.rag.put(upload.name, upload.getvalue(), target,
-                                          docs[target].version if target else None)
+            try:
+                with observe("import"):
+                    indexed, outcome = self.rag.put(upload.name, upload.getvalue(), target,
+                                              docs[target].version if target else None,
+                                              expected_snapshot=snapshot)
+            except IndexChanged:
+                self.state.document_update_conflict = True
+                st.rerun()
+            # Track only this write, never an intervening change from another tab.
+            current = dict(snapshot)
+            if outcome == "updated":
+                self.state.offered_archive = sorted(set(archive) | {(indexed.id, current[indexed.id])})
+            current[indexed.id] = indexed.version
+            self.state.offered_documents = sorted(current.items())
             self.state.notice = {"added": "Документ добавлен.", "updated": "Документ обновлён.",
                                  "duplicate": "Файл уже индексирован."}[outcome]
             st.rerun()
@@ -643,10 +662,20 @@ class Site:
                     self.go("transcripts", selected_ref=ref, seek=0)
                 if st.button("Задать вопрос по документу", key="ask_" + doc.id):
                     self.go("questions", document_scope=doc.id)
-                if st.checkbox("Удалить документ и его версии", key="confirm_" + doc.version):
+                confirm = "confirm_" + doc.version
+                if stale or conflict:
+                    self.state[confirm] = False
+                if st.checkbox("Удалить документ и его версии", key=confirm, disabled=conflict):
                     if st.button("Подтвердить удаление", key="remove_" + doc.version):
-                        with observe("delete"):
-                            removed = self.rag.delete(doc.id, doc.version)
+                        try:
+                            with observe("delete"):
+                                removed = self.rag.delete(doc.id, doc.version, expected_archive=archive)
+                        except IndexChanged:
+                            self.state.document_update_conflict = True
+                            st.rerun()
+                        if removed:
+                            self.state.offered_documents = [row for row in snapshot if row[0] != doc.id]
+                            self.state.offered_archive = [row for row in archive if row[0] != doc.id]
                         self.state.notice = "Документ удалён." if removed else "Версия изменилась."
                         st.rerun()
 

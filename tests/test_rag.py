@@ -124,6 +124,22 @@ class TestProvider:
                           dtype=np.float32).reshape(-1, 2)
 
 
+def test_delete_rechecks_archive_inside_write_transaction(tmp_path):
+    from src.rag.store import IndexChanged, Store
+
+    store = Store(tmp_path / "index.sqlite")
+    first = load_document("plan.txt", b"first revision")
+    store.put(first)
+    archive = store.archive_snapshot()
+    second = load_document("plan.txt", b"second revision", first.id)
+    store.put(second, replace_version=first.version)
+    store.put(first, replace_version=second.version)
+    with pytest.raises(IndexChanged):
+        store.delete(first.id, first.version, expected_archive=archive)
+    assert store.versions(first.id) == (first, second)
+    assert store.delete(first.id, first.version, expected_archive=store.archive_snapshot())
+
+
 def test_store_update_delete_and_dense_rollback(tmp_path):
     store = Store(tmp_path / "test.sqlite")
     a, b = text("red apples"), text("blue sky")
@@ -262,7 +278,7 @@ def test_ragas_id_integration_when_installed():
     assert rows[1]["IDBasedContextRecall"]["value"] == pytest.approx(0.5)
 
 
-@pytest.mark.parametrize("operation", ["delete", "replace", "search"])
+@pytest.mark.parametrize("operation", ["delete", "replace", "search", "archive"])
 def test_streamlit_rejects_stale_document_actions(monkeypatch, ui_rag_db, operation):
     from streamlit.testing.v1 import AppTest
     from src.rag.store import Store
@@ -280,6 +296,9 @@ def test_streamlit_rejects_stale_document_actions(monkeypatch, ui_rag_db, operat
     next(b for b in fresh.button if b.label == "Индексировать").click().run()
     updated, = store.documents()
     assert updated.id == original.id and updated.version != original.version
+    if operation == "archive":
+        updated, _ = store.put(original, replace_version=updated.version)
+        assert updated == original
     calls = []
     def record(*args, **kwargs):
         calls.append(kwargs)

@@ -352,6 +352,73 @@ def test_search_question_unicode_limit(local):
         lookup("Я" * 2001)
 
 
+def test_local_documents_cannot_add_on_retry_after_stale_update(local):
+    from streamlit.testing.v1 import AppTest
+
+    first, _ = local.rag.put("plan.txt", b"first revision")
+    app = AppTest.from_string("""
+import streamlit as st
+from types import SimpleNamespace
+from src.local_ui import Site
+store = st.session_state.store
+ui = SimpleNamespace(state=st.session_state, rag=store.rag, audio=store.audio,
+                     document_labels=Site.document_labels, source=store.source)
+Site.documents(ui)
+""")
+    app.session_state.store = local
+    app.run()
+    assert not app.exception
+    app.selectbox[0].set_value(first.id)
+    app.file_uploader[0].upload("plan.txt", b"old tab replacement", "text/plain")
+    app.run()
+    assert not app.exception
+    updated, _ = local.rag.put("plan.txt", b"second revision", first.id, first.version)
+    next(b for b in app.button if b.label == "Индексировать").click().run()
+    assert not app.exception
+    assert local.rag.documents() == (updated,)
+    assert app.warning
+    next(b for b in app.button if b.label == "Индексировать").click().run()
+    assert not app.exception
+    assert local.rag.documents() == (updated,)
+    next(b for b in app.button if b.label == "Подтвердить список документов").click().run()
+    assert local.rag.documents() == (updated,)
+    app.selectbox[0].set_value(updated.id)
+    next(b for b in app.button if b.label == "Индексировать").click().run()
+    assert not app.exception
+    revised, = local.rag.documents()
+    assert revised.id == updated.id and revised.text == "old tab replacement"
+    assert not app.warning
+    app.checkbox[-1].check().run()
+    next(b for b in app.button if b.label == "Подтвердить удаление").click().run()
+    assert not app.exception and not app.warning
+    assert not local.rag.documents()
+
+
+def test_local_stale_delete_preserves_new_archive(local):
+    from streamlit.testing.v1 import AppTest
+
+    first, _ = local.rag.put("plan.txt", b"first revision")
+    app = AppTest.from_string("""
+import streamlit as st
+from types import SimpleNamespace
+from src.local_ui import Site
+store = st.session_state.store
+ui = SimpleNamespace(state=st.session_state, rag=store.rag, audio=store.audio,
+                     document_labels=Site.document_labels, source=store.source)
+Site.documents(ui)
+""")
+    app.session_state.store = local
+    app.run()
+    assert not app.exception
+    app.checkbox[-1].check().run()
+    updated, _ = local.rag.put("plan.txt", b"second revision", first.id, first.version)
+    local.rag.put("plan.txt", b"first revision", first.id, updated.version)
+    next(b for b in app.button if b.label == "Подтвердить удаление").click().run()
+    assert not app.exception
+    assert local.rag.versions(first.id) == (first, updated)
+    assert app.warning
+
+
 @pytest.mark.parametrize("revoke", ["/apply-template", "/completion"])
 def test_local_generation_rejects_revoked_access_without_document_changes(local, monkeypatch, revoke):
     from io import BytesIO

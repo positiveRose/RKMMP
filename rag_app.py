@@ -8,6 +8,7 @@ from src.observability import correlation, error_type, observe, start_metrics_se
 
 from src.rag.documents import MAX_FILE
 from src.rag.search import BM25, split_document
+from src.rag.store import IndexChanged
 from src.streamlit_auth import require_access
 from src.ui_search import MAX_QUESTION_LENGTH, display_source, search
 from src.workspaces import CONFIG, RagWorkspace
@@ -41,7 +42,10 @@ def app():
     snapshot = store.store.snapshot(docs)
     offered = st.session_state.get("offered_documents")
     st.session_state["offered_documents"] = snapshot
-    stale = offered is not None and offered != snapshot
+    archive = store.archive_snapshot()
+    offered_archive = st.session_state.get("offered_archive")
+    st.session_state["offered_archive"] = archive
+    stale = offered is not None and (offered != snapshot or offered_archive != archive)
     with st.expander(f"Документы ({len(docs)})"):
         if docs:
             for doc in docs:
@@ -68,7 +72,8 @@ def app():
             if put and upload is not None:
                 with observe("import"):
                     _, outcome = store.put(upload.name, upload.getvalue(), target,
-                                           by_id[target].version if target else None)
+                                           by_id[target].version if target else None,
+                                           expected_snapshot=snapshot)
                 st.session_state["notice"] = {"added": "Документ добавлен", "updated": "Документ обновлён",
                                               "duplicate": "Этот файл уже индексирован"}[outcome]
                 st.rerun()
@@ -76,11 +81,14 @@ def app():
                 st.info("Выберите файл для индексации.")
             if delete and target is not None:
                 with observe("delete"):
-                    removed = store.delete(target, by_id[target].version)
+                    removed = store.delete(target, by_id[target].version, expected_archive=archive)
                 st.session_state["notice"] = "Документ удалён" if removed else "Документ изменён другим запросом."
                 st.rerun()
             if delete and target is None:
                 st.info("Выберите документ для удаления.")
+        except IndexChanged:
+            st.session_state["document_conflict"] = True
+            st.rerun()
         except (ValueError, OSError, sqlite3.Error) as error:
             st.error(f"Операция с документом не выполнена ({error_type(error)}).")
 

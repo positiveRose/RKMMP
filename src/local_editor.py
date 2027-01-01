@@ -10,7 +10,7 @@ import streamlit as st
 
 from src.access import ID
 from src.document_export import timestamp
-from src.local_store import IndexChanged
+from src.rag.store import IndexChanged
 from src.models import AlignedSegment, Dialogue
 from src.observability import observe
 from src.ui_audio import local_downloads, edited_dialogue
