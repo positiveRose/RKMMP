@@ -272,10 +272,27 @@ def test_speaker_filter_after_edit_and_reindex(workspace, dialogue):
         return store.rag.search("четыре", "BM25", 5, SearchFilter(doc.id, speaker=speaker), scoped=True)[1]
 
     assert hits("A") and not hits("B")
+
     changes = split(dialogue, {}, 0, 2, 1.275, "A", "B")
     updated = materialize(dialogue, changes)
     revision = store.save_draft(key, 0, changes)
     saved = store.publish(key, updated, revision)
+    from streamlit.testing.v1 import AppTest
+
+    old_tab = AppTest.from_string("""
+from types import SimpleNamespace
+import streamlit as st
+from src.local_editor import edit
+
+store = st.session_state.store
+ref = st.session_state.ref
+ui = SimpleNamespace(state=st.session_state, store=store, audio=store.audio)
+edit(ui, ref, store.audio.result(ref), True)
+""", default_timeout=10)
+    old_tab.session_state.store = store
+    old_tab.session_state.ref = key
+    old_tab.run()
+    assert not old_tab.exception
     current, status = store.index(saved)
     assert status == "updated" and current.id == doc.id and current.version != doc.version
     assert len(store.rag.documents()) == 1 and store.source(current) == saved
@@ -283,6 +300,19 @@ def test_speaker_filter_after_edit_and_reindex(workspace, dialogue):
     block = hits("B")[0].chunk.blocks[0]
     assert block.start_seconds == 1.275 and block.speaker == "B"
     assert store.index(saved)[1] == "duplicate"
+
+    old_tab.run()
+    assert not old_tab.exception
+    next(b for b in old_tab.button if b.label == "Добавить в базу знаний").click().run()
+    assert not old_tab.exception
+    assert store.rag.documents() == (current,)
+    assert any("измен" in msg.value.lower() for msg in old_tab.warning)
+    assert hits("B") and not hits("A")
+
+    next(b for b in old_tab.button if b.label == "Добавить в базу знаний").click().run()
+    assert not old_tab.exception
+    assert store.source(store.rag.documents()[0]) == key
+    assert hits("A") and not hits("B")
 
 
 def test_export_preserves_short_utterances_and_overlap_without_inferred_speaker(tmp_path):

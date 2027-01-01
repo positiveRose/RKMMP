@@ -262,6 +262,46 @@ def test_ragas_id_integration_when_installed():
     assert rows[1]["IDBasedContextRecall"]["value"] == pytest.approx(0.5)
 
 
+@pytest.mark.parametrize("operation", ["delete", "replace", "search"])
+def test_streamlit_rejects_stale_document_actions(monkeypatch, ui_rag_db, operation):
+    from streamlit.testing.v1 import AppTest
+    from src.rag.store import Store
+
+    store = Store(ui_rag_db)
+    monkeypatch.delenv("RKMMP_RAG_E5", raising=False)
+    monkeypatch.setenv("RKMMP_RAG_PROVIDER", "local")
+    store.put(load_document("original.txt", b"first revision of the schedule"))
+    original, = store.documents()
+    app = Path(__file__).resolve().parents[1] / "rag_app.py"
+    old = AppTest.from_file(app).run()
+    fresh = AppTest.from_file(app).run()
+    fresh.selectbox[0].set_value(original.id)
+    fresh.file_uploader[0].upload("original.txt", b"second revision of the schedule", "text/plain")
+    next(b for b in fresh.button if b.label == "Индексировать").click().run()
+    updated, = store.documents()
+    assert updated.id == original.id and updated.version != original.version
+    calls = []
+    def record(*args, **kwargs):
+        calls.append(kwargs)
+        return store.current_snapshot(), [], None, [], None
+
+    monkeypatch.setattr("src.ui_search.search", record)
+    if operation == "search":
+        old.text_input[0].set_value("schedule")
+        next(b for b in old.button if b.label == "Найти").click().run()
+    else:
+        old.selectbox[0].set_value(original.id)
+        if operation == "replace":
+            old.file_uploader[0].upload("stale.txt", b"stale revision of the schedule", "text/plain")
+        action = "Индексировать" if operation == "replace" else "Удалить выбранный документ"
+        next(b for b in old.button if b.label == action).click().run()
+    assert not old.exception
+    assert store.documents() == (updated,)
+    assert not calls
+    assert any("измен" in msg.value.lower() for msg in old.warning)
+    assert len(store.versions(original.id)) == 2
+
+
 def test_streamlit_search_rerun_and_delete(tmp_path, monkeypatch, ui_rag_db):
     from streamlit.testing.v1 import AppTest
 

@@ -10,6 +10,7 @@ import streamlit as st
 
 from src.access import ID
 from src.document_export import timestamp
+from src.local_store import IndexChanged
 from src.models import AlignedSegment, Dialogue
 from src.observability import observe
 from src.ui_audio import local_downloads, edited_dialogue
@@ -367,13 +368,25 @@ def _actions(ui, ref, data, draft):
             st.caption("Экспортируется сохранённая версия без черновика.")
         if menu.open:
             local_downloads(ui.audio, ref)
+    # A rerun of an old transcript must not silently approve newer index contents.
+    offered_ref, offered = ui.state.get("editor_index_offer", (None, None))
+    if offered_ref != ref:
+        offered = ui.store.rag.snapshot()
+        ui.state.editor_index_offer = (ref, offered)
     if index.button("Добавить в базу знаний", disabled=editing or bool(draft.changes) or draft.failed):
         from src.rag.documents import MAX_FILE
         if len(ui.audio.read(ref, "json")) > MAX_FILE:
             st.warning("Для индексации нужен JSON до 8 МиБ. Экспорт по-прежнему доступен.")
             return
-        with observe("import"):
-            doc, outcome = ui.store.index(ref)
+        try:
+            with observe("import"):
+                doc, outcome = ui.store.index(ref, expected_snapshot=offered)
+        except IndexChanged:
+            ui.state.editor_index_offer = (ref, ui.store.rag.snapshot())
+            st.warning("База знаний изменилась. Проверьте текущий источник в разделе «Документы». "
+                       "Повторное добавление заменит текущую версию в поиске.")
+            return
+        ui.state.editor_index_offer = (ref, ui.store.rag.snapshot())
         ui.state.notice = {"added": "Расшифровка добавлена.", "updated": "Индекс обновлён.",
                            "duplicate": "Эта версия уже в базе знаний."}[outcome]
         ui.state["document_scope"] = doc.id

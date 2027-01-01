@@ -38,6 +38,10 @@ def app():
         st.error(f"Хранилище недоступно ({error_type(error)}).")
         return
     by_id = {doc.id: doc for doc in docs}
+    snapshot = store.store.snapshot(docs)
+    offered = st.session_state.get("offered_documents")
+    st.session_state["offered_documents"] = snapshot
+    stale = offered is not None and offered != snapshot
     with st.expander(f"Документы ({len(docs)})"):
         if docs:
             for doc in docs:
@@ -53,6 +57,9 @@ def app():
             put = st.form_submit_button("Индексировать")
             delete = st.form_submit_button("Удалить выбранный документ", disabled=not docs)
         try:
+            if stale and (put or delete):
+                st.warning("Список документов изменился. Проверьте версии и повторите действие.")
+                return
             if put and upload is not None:
                 with observe("import"):
                     _, outcome = store.put(upload.name, upload.getvalue(), target,
@@ -113,18 +120,19 @@ def app():
         consent = provider_name != "deepseek" or st.checkbox(
             "Разрешаю отправить вопрос и выбранные фрагменты в DeepSeek с учётом настроенного бюджета")
         submitted = st.form_submit_button("Найти")
-    snapshot = sorted((doc.id, doc.version) for doc in docs)
     search_scope = (scope_id, scope_version, scope_meeting, scope_speaker, interval)
     if submitted:
         with correlation():
             st.session_state.pop("search_result", None)
-            if not query.strip():
+            if stale:
+                st.warning("Список документов изменился. Проверьте источники и повторите поиск.")
+            elif not query.strip():
                 st.info("Введите вопрос.")
             else:
                 try:
                     snapshot, hits, answer, context, generation_error = search(
                         store, query, method, top_k, search_scope, rebuild, e5_path, ask,
-                        provider_name, generator_port, consent)
+                        provider_name, generator_port, consent, expected_snapshot=snapshot)
                     st.session_state["search_result"] = (snapshot, search_scope, hits, answer, context, generation_error)
                 except (ImportError, ValueError, OSError, RuntimeError, sqlite3.Error) as error:
                     st.error(f"Поиск не выполнен ({error_type(error)}).")

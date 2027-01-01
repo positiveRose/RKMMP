@@ -19,6 +19,10 @@ METHODS = ("BM25", "Dense", "Hybrid")
 PROVIDERS = ("Поиск без генерации", "Локальная модель", "DeepSeek")
 
 
+class IndexChanged(ValueError):
+    """The document list changed after the editor offered this action."""
+
+
 class TimelineMismatch(ValueError):
     """The stored video transcript cannot be synchronized with its original timeline."""
 
@@ -199,7 +203,7 @@ class LocalStore:
             db.execute("UPDATE drafts SET rev=rev+1,data='{}' WHERE ref=?", (ref,))
             return saved
 
-    def index(self, ref):
+    def index(self, ref, *, expected_snapshot=None):
         from src.rag.documents import MAX_FILE, digest
         raw = self.audio.read(ref, "json")
         if len(raw) > MAX_FILE:
@@ -209,6 +213,8 @@ class LocalStore:
             raise ValueError("Нет исходной записи")
         self.audio.queue.check_storage(len(raw))
         docs = self.rag.documents()
+        if expected_snapshot is not None and self.rag.store.snapshot(docs) != expected_snapshot:
+            raise IndexChanged()
         target = next((d for d in docs if d.metadata.get("recording") == job.id), None)
         duplicate = next((d for d in docs if d.file_hash == digest(raw)), None)
         if duplicate and not target:
