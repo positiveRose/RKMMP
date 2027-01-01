@@ -200,7 +200,7 @@ class LocalStore:
             db.execute("UPDATE drafts SET rev=rev+1,data='{}' WHERE ref=?", (ref,))
             return saved
 
-    def index(self, ref, *, expected_snapshot=None):
+    def index(self, ref, *, expected_snapshot=None, expected_archive=None):
         from src.rag.documents import MAX_FILE, digest
         raw = self.audio.read(ref, "json")
         if len(raw) > MAX_FILE:
@@ -209,7 +209,9 @@ class LocalStore:
         if job is None:
             raise ValueError("Нет исходной записи")
         self.audio.queue.check_storage(len(raw))
-        docs = self.rag.documents()
+        docs, archive = self.rag.document_view()
+        if expected_archive is not None and archive != expected_archive:
+            raise IndexChanged()
         snapshot = self.rag.store.snapshot(docs)
         if expected_snapshot is not None and snapshot != expected_snapshot:
             raise IndexChanged()
@@ -219,7 +221,7 @@ class LocalStore:
             target = duplicate
         return self.rag.put("transcript.json", raw, target.id if target else None,
                             target.version if target else None, recording=(job.id, ref),
-                            expected_snapshot=snapshot)
+                            expected_snapshot=snapshot, expected_archive=archive)
 
     def source(self, doc):
         ref = doc.metadata.get("transcript")

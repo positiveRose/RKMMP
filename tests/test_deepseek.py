@@ -731,6 +731,33 @@ def test_authorization_checked_before_retry(tmp_path, monkeypatch, retry):
     assert ledger.status()["budget"]["remaining_attempts"] == 1
 
 
+@pytest.mark.parametrize("change", ["removed", "rotated"])
+@pytest.mark.parametrize("when", ["retry", "reserved"])
+def test_key_change_blocks_sending(tmp_path, monkeypatch, change, when):
+    monkeypatch.setattr("src.rag.deepseek.sleep", lambda _: None)
+    client, ledger, observed = transport(tmp_path, [HTTPError(URL, 429, "", {}, BytesIO()), envelope(reply())])
+    path = tmp_path / "synthetic.key"
+    path.write_text(FAKE, encoding="ascii")
+    client.key_provider = lambda: path.read_text("ascii")
+
+    def change_key():
+        if change == "removed":
+            path.unlink()
+        else:
+            path.write_text("replacement-fixture", encoding="ascii")
+
+    def check():
+        if when == "reserved" and ledger.pending() and path.exists():
+            change_key()
+
+    if when == "retry":
+        monkeypatch.setattr("src.rag.deepseek.sleep", lambda _: change_key())
+    with pytest.raises(DeepSeekError):
+        client.complete(("system", "question"), 64, json.loads, "test", authorize=check)
+    assert len(observed) == (1 if when == "retry" else 0)
+    assert not ledger.pending()
+
+
 def test_access_revoked_after_reservation_closes_attempt_without_charge(tmp_path):
     from src.access import Denied
 

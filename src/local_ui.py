@@ -3,6 +3,7 @@ from importlib.util import find_spec
 import os
 from pathlib import Path
 import sqlite3
+import stat
 
 import streamlit as st
 
@@ -82,12 +83,36 @@ def installed_models():
 
 
 def local_generator(root, owner, *, authorize):
-    key = private_path(root / "deepseek.key")
-    policy = Policy.from_file(private_path(root / "deepseek-policy.json"))
+    def checked_file(name, maximum):
+        path = private_path(root / name)
+        info = path.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > maximum:
+            raise ValueError("Недопустимый файл внешней настройки")
+        if os.name != "nt" and (info.st_uid != os.getuid() or info.st_mode & 0o077):
+            raise ValueError("Недостаточная защита внешней настройки")
+        return path
+
+    def read_key():
+        with checked_file("deepseek.key", 4096).open("rb") as stream:
+            value = stream.read(4097)
+        if len(value) > 4096:
+            raise ValueError("Слишком большой файл ключа")
+        return value.decode("ascii")
+
+    def read_policy():
+        return Policy.from_file(checked_file("deepseek-policy.json", 16384))
+
+    policy = read_policy()
+
+    def verify():
+        authorize()
+        if read_policy() != policy:
+            raise ValueError("Настройки бюджета изменились. Подтвердите новый запрос.")
+
     ledger = Ledger(private_sqlite(root / "deepseek.sqlite"), policy)
-    client = DeepSeek(ledger, key_provider=lambda: private_path(key).read_text("ascii"),
+    client = DeepSeek(ledger, key_provider=read_key,
                       connect_timeout=10, timeout=60, deadline=75)
-    return AnswerGenerator(DeepSeekBackend(client, "streamlit-grounded-v1:" + owner, authorize=authorize),
+    return AnswerGenerator(DeepSeekBackend(client, "streamlit-grounded-v1:" + owner, authorize=verify),
                            client.max_output)
 
 
@@ -100,8 +125,11 @@ class Site:
         self.state = st.session_state
         self.pages = {}
         self.whisper, self.community, self.e5, self.engine = installed_models()
-        self.external = all(private_path(self.store.root / name).is_file()
-                            for name in ("deepseek.key", "deepseek-policy.json"))
+        try:
+            self.external = all(private_path(self.store.root / name).is_file()
+                                for name in ("deepseek.key", "deepseek-policy.json"))
+        except OSError:
+            self.external = False
         try:
             self.prefs = self.store.preferences()
         except ERRORS:
@@ -600,13 +628,13 @@ class Site:
 
     def documents(self):
         st.title("Документы")
-        docs = {d.id: d for d in self.rag.documents()}
+        documents, archive = self.rag.document_view()
+        docs = {d.id: d for d in documents}
         st.caption("TXT в UTF-8, DOCX или Dialogue JSON · до 8 МиБ. Поиск использует актуальные версии.")
         labels = self.document_labels(docs)
         offered = self.state.get("offered_documents")
         snapshot = self.rag.store.snapshot(tuple(docs.values()))
         self.state.offered_documents = snapshot
-        archive = self.rag.archive_snapshot()
         offered_archive = self.state.get("offered_archive")
         self.state.offered_archive = archive
         stale = offered is not None and (offered != snapshot or offered_archive != archive)
@@ -629,14 +657,13 @@ class Site:
                 with observe("import"):
                     indexed, outcome = self.rag.put(upload.name, upload.getvalue(), target,
                                               docs[target].version if target else None,
-                                              expected_snapshot=snapshot)
+                                              expected_snapshot=snapshot, expected_archive=archive)
             except IndexChanged:
                 self.state.document_update_conflict = True
                 st.rerun()
             # Track only this write, never an intervening change from another tab.
             current = dict(snapshot)
-            if outcome == "updated":
-                self.state.offered_archive = sorted(set(archive) | {(indexed.id, current[indexed.id])})
+            self.state.offered_archive = archive + 1
             current[indexed.id] = indexed.version
             self.state.offered_documents = sorted(current.items())
             self.state.notice = {"added": "Документ добавлен.", "updated": "Документ обновлён.",
@@ -675,7 +702,7 @@ class Site:
                             st.rerun()
                         if removed:
                             self.state.offered_documents = [row for row in snapshot if row[0] != doc.id]
-                            self.state.offered_archive = [row for row in archive if row[0] != doc.id]
+                            self.state.offered_archive = archive + 1
                         self.state.notice = "Документ удалён." if removed else "Версия изменилась."
                         st.rerun()
 

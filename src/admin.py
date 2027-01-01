@@ -6,7 +6,7 @@ import sqlite3
 from uuid import uuid4
 
 from src.access import Accounts, Denied, ID, private_path, private_sqlite
-from src.rag.store import Store
+from src.rag.store import SCHEMA_VERSION, Store
 
 
 def snapshot_legacy(accounts, legacy):
@@ -24,7 +24,7 @@ def snapshot_legacy(accounts, legacy):
         with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as old, \
                 closing(sqlite3.connect(pending)) as frozen:
             version, = old.execute("PRAGMA user_version").fetchone()
-            if version not in (1, 2):
+            if version not in (1, 2, SCHEMA_VERSION):
                 raise ValueError("Unsupported legacy schema")
             old.backup(frozen)
             if frozen.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
@@ -58,7 +58,7 @@ def assign(accounts, snapshot, document_id, owner):
             raise ValueError("Unknown legacy document")
         previous = source.execute(
             "SELECT document_id,version,payload FROM document_versions WHERE document_id=?", (document_id,)
-        ).fetchall() if source.execute("PRAGMA user_version").fetchone() == (2,) else []
+        ).fetchall() if source.execute("PRAGMA user_version").fetchone()[0] in (2, SCHEMA_VERSION) else []
     # Validate deserialization before adding any copied document to a workspace.
     active = Store._unpack(record[2])
     if (active.id, active.version) != record[:2]:
@@ -85,7 +85,7 @@ def assign(accounts, snapshot, document_id, owner):
     target = private_path(accounts.root / "users" / owner / "rag.sqlite")
 
     store = Store(target, guard=private_sqlite)
-    with store._connection(write=True) as db:
+    with store._connection(write=True, document_change=True) as db:
         db.execute("CREATE TABLE IF NOT EXISTS legacy_receipts (document_id TEXT PRIMARY KEY, snapshot TEXT NOT NULL)")
         done = db.execute("SELECT snapshot FROM legacy_receipts WHERE document_id=?", (document_id,)).fetchone()
         if done is None:

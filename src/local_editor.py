@@ -371,8 +371,10 @@ def _actions(ui, ref, data, draft):
     # A rerun of an old transcript must not silently approve newer index contents.
     offered_ref, offered = ui.state.get("editor_index_offer", (None, None))
     if offered_ref != ref:
-        offered = ui.store.rag.snapshot()
+        docs, revision = ui.store.rag.document_view()
+        offered = ui.store.rag.store.snapshot(docs)
         ui.state.editor_index_offer = (ref, offered)
+        ui.state.editor_index_revision = revision
         ui.state.pop("editor_index_conflict", None)
     conflict = ui.state.get("editor_index_conflict") == ref
     if conflict:
@@ -389,15 +391,19 @@ def _actions(ui, ref, data, draft):
             return
         try:
             with observe("import"):
-                doc, outcome = ui.store.index(ref, expected_snapshot=offered)
+                doc, outcome = ui.store.index(ref, expected_snapshot=offered,
+                                              expected_archive=ui.state.editor_index_revision)
         except IndexChanged:
-            ui.state.editor_index_offer = (ref, ui.store.rag.snapshot())
+            docs, revision = ui.store.rag.document_view()
+            ui.state.editor_index_offer = (ref, ui.store.rag.store.snapshot(docs))
+            ui.state.editor_index_revision = revision
             ui.state.editor_index_conflict = ref
             st.rerun()
         # Only the committed version is known here. A fresh read can include a concurrent update.
         indexed = dict(offered)
         indexed[doc.id] = doc.version
         ui.state.editor_index_offer = (ref, sorted(indexed.items()))
+        ui.state.editor_index_revision += 1
         ui.state.notice = {"added": "Расшифровка добавлена.", "updated": "Индекс обновлён.",
                            "duplicate": "Эта версия уже в базе знаний."}[outcome]
         ui.state["document_scope"] = doc.id

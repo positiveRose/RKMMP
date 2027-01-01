@@ -394,6 +394,92 @@ Site.documents(ui)
     assert not local.rag.documents()
 
 
+def test_local_bad_external_config_does_not_disable_search(local, monkeypatch):
+    from types import SimpleNamespace
+    from src.local_ui import Site
+
+    def reject(path):
+        raise Denied("configuration")
+
+    monkeypatch.setattr("src.local_ui.private_path", reject)
+    monkeypatch.setattr("src.local_ui.installed_models", lambda: (False, False, False, False))
+    site = Site(SimpleNamespace(store=local))
+    assert not site.external and site.rag is local.rag
+
+
+def test_local_form_requires_new_consent(local, monkeypatch):
+    from streamlit.testing.v1 import AppTest
+
+    local.rag.put("plan.txt", b"schedule confirmed")
+    calls = []
+
+    def external(*args, **kwargs):
+        calls.append(True)
+        raise RuntimeError("synthetic transport unavailable")
+
+    monkeypatch.setenv("RKMMP_RAG_E5", "")
+    monkeypatch.setattr("src.local_ui.local_generator", external)
+    monkeypatch.setattr("src.local_ui.installed_models", lambda: (False, False, False, False))
+    app = AppTest.from_string("""
+import streamlit as st
+from types import SimpleNamespace
+from src.local_ui import Site
+site = Site(SimpleNamespace(store=st.session_state.store))
+site.external = True
+site.questions()
+""")
+    app.session_state.store = local
+    app.run()
+
+    def submit(allow):
+        next(w for w in app.selectbox if w.label == "Генерация").set_value("DeepSeek")
+        next(w for w in app.text_input if w.label == "Вопрос").set_value("schedule")
+        if allow:
+            next(w for w in app.checkbox if w.label.startswith("Разрешаю")).check()
+        next(w for w in app.button if w.label == "Найти").click().run()
+        assert not app.exception
+
+    submit(False)
+    assert not calls
+    submit(True)
+    assert len(calls) == 1
+    assert not next(w for w in app.checkbox if w.label.startswith("Разрешаю")).value
+    submit(False)
+    assert len(calls) == 1
+
+
+def test_local_policy_revocation_stops_retry(tmp_path, monkeypatch):
+    from io import BytesIO
+    from urllib.error import HTTPError
+    from src.local_ui import local_generator
+    from src.rag.deepseek import URL
+
+    key = tmp_path / "deepseek.key"
+    key.write_text("synthetic-local-test", encoding="ascii")
+    key.chmod(0o600)
+    policy = tmp_path / "deepseek-policy.json"
+    policy.write_text('{"max_attempts":2,"max_usd":1,"input_usd_per_million":1,"output_usd_per_million":2}',
+                      encoding="ascii")
+    policy.chmod(0o600)
+    client = local_generator(tmp_path, "test", authorize=lambda: None).backend
+    observed = []
+
+    def refuse(request, timeout):
+        observed.append(True)
+        policy.unlink()
+        raise HTTPError(URL, 429, "", {}, BytesIO())
+
+    monkeypatch.setattr("src.rag.deepseek.sleep", lambda _: None)
+    monkeypatch.setattr(client.client.opener, "open", refuse)
+    with pytest.raises((OSError, ValueError, RuntimeError)):
+        client.client.complete(("system", "question"), 64, json.loads, "test", authorize=client.authorize)
+    assert len(observed) == 1
+    assert not client.client.ledger.pending()
+    key.write_text("x" * 4097, encoding="ascii")
+    with pytest.raises(ValueError):
+        client.client.key_provider()
+
+
 def test_local_stale_delete_preserves_new_archive(local):
     from streamlit.testing.v1 import AppTest
 

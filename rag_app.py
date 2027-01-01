@@ -34,7 +34,7 @@ def app():
     try:
         with observe("store"):
             store = RagWorkspace(access)
-            docs = store.documents()
+            docs, archive = store.document_view()
     except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
         st.error(f"Хранилище недоступно ({error_type(error)}).")
         return
@@ -42,7 +42,6 @@ def app():
     snapshot = store.store.snapshot(docs)
     offered = st.session_state.get("offered_documents")
     st.session_state["offered_documents"] = snapshot
-    archive = store.archive_snapshot()
     offered_archive = st.session_state.get("offered_archive")
     st.session_state["offered_archive"] = archive
     stale = offered is not None and (offered != snapshot or offered_archive != archive)
@@ -73,7 +72,7 @@ def app():
                 with observe("import"):
                     _, outcome = store.put(upload.name, upload.getvalue(), target,
                                            by_id[target].version if target else None,
-                                           expected_snapshot=snapshot)
+                                           expected_snapshot=snapshot, expected_archive=archive)
                 st.session_state["notice"] = {"added": "Документ добавлен", "updated": "Документ обновлён",
                                               "duplicate": "Этот файл уже индексирован"}[outcome]
                 st.rerun()

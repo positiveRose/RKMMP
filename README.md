@@ -8,6 +8,7 @@
 
 ```powershell
 py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade "pip>=26.2,<27"
 .\.venv\Scripts\python.exe -m pip install -r requirements-core.txt
 .\.venv\Scripts\python.exe run_local.py
 ```

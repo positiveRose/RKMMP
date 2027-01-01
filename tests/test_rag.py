@@ -124,6 +124,76 @@ class TestProvider:
                           dtype=np.float32).reshape(-1, 2)
 
 
+def test_delete_rejects_changed_metadata_under_same_hash(tmp_path):
+    from dataclasses import replace
+    from src.rag.store import IndexChanged, Store
+
+    store = Store(tmp_path / "index.sqlite")
+    first = load_document("plan.txt", b"first revision")
+    store.put(first)
+    archive = store.archive_snapshot()
+    linked = replace(first, metadata={"recording": "synthetic-recording"})
+    store.put(linked)
+    with pytest.raises(IndexChanged):
+        store.delete(first.id, first.version, expected_archive=archive)
+    assert store.documents() == (linked,)
+
+
+def test_delete_rejects_rewritten_archive_under_same_hash(tmp_path):
+    from src.rag.store import IndexChanged, Store
+
+    store = Store(tmp_path / "index.sqlite")
+    first = load_document("plan.txt", b"first revision")
+    second = load_document("plan.txt", b"second revision", first.id)
+    store.put(first)
+    store.put(second, replace_version=first.version)
+    store.put(first, replace_version=second.version)
+    archive = store.archive_snapshot()
+    renamed = load_document("renamed.txt", b"second revision", first.id)
+    store.put(renamed, replace_version=first.version)
+    store.put(first, replace_version=second.version)
+    with pytest.raises(IndexChanged):
+        store.delete(first.id, first.version, expected_archive=archive)
+    assert store.versions(first.id) == (first, renamed)
+
+
+def test_import_rejects_non_text_speaker_names():
+    from src.models import Dialogue
+
+    data = Dialogue("sample.wav", "ru", 1, "fixture", {}, []).to_dict()
+    data["speakers"] = {"A": ["label"]}
+    data["segments"] = [{"start": 0, "end": 1, "text": "test", "speaker": "A"}]
+    with pytest.raises(ValueError):
+        load_document("dialogue.json", json.dumps(data).encode())
+
+
+def test_store_migrates_existing_document_database(tmp_path):
+    import sqlite3
+    from src.rag.store import Store, IndexChanged
+
+    db = tmp_path / "index.sqlite"
+    first = load_document("plan.txt", b"first revision")
+    store = Store(db)
+    store.put(first)
+    with sqlite3.connect(db) as conn:
+        conn.execute("DROP TABLE document_revision")
+        conn.execute("PRAGMA user_version=2")
+    reopened = Store(db)
+    docs, revision = reopened.document_view()
+    assert docs == (first,)
+    reopened.confirm_export_alias(first.id, "plan.docx")
+    with pytest.raises(IndexChanged):
+        reopened.put(first, expected_archive=revision)
+    assert reopened.documents()[0].aliases == ("plan.docx",)
+
+
+def test_import_bounds_paragraph_count(monkeypatch):
+    monkeypatch.setattr("src.rag.documents.MAX_BLOCKS", 3)
+    assert len(load_document("plan.txt", b"one\n\nthree").blocks) == 3
+    with pytest.raises(ValueError):
+        load_document("plan.txt", b"one\n\nthree\n")
+
+
 def test_delete_rechecks_archive_inside_write_transaction(tmp_path):
     from src.rag.store import IndexChanged, Store
 

@@ -20,7 +20,7 @@ from src.document_export import export_documents
 from src.models import AlignedSegment, Dialogue
 from src.rag.documents import load_document
 from src.rag.search import SearchFilter
-from src.rag.store import Store
+from src.rag.store import SCHEMA_VERSION, Store
 from src.workspaces import AudioWorkspace, RagWorkspace
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -330,7 +330,7 @@ def test_schema_upgrade_quarantine_and_explicit_migration_are_repeatable(subject
                              replace_version=original.version)
     assert upgraded.versions(original.id) == (revised, original)
     with sqlite3.connect(old_path) as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (2,)
+        assert db.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
 
 
 def test_migration_write_failure_keeps_original_and_blocks_other_owner(subjects, tmp_path, monkeypatch):
@@ -341,10 +341,10 @@ def test_migration_write_failure_keeps_original_and_blocks_other_owner(subjects,
     match = alpha.principal().id
     real = Store._connection
 
-    def refuse(connection, write=False):
+    def refuse(connection, write=False, **kwargs):
         if write and match in connection.path.parts:
             raise OSError("synthetic filesystem failure")
-        return real(connection, write=write)
+        return real(connection, write=write, **kwargs)
 
     with monkeypatch.context() as override:
         override.setattr(Store, "_connection", refuse)

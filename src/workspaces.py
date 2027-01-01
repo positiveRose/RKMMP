@@ -51,7 +51,12 @@ class RagWorkspace:
         self.access.principal()
         return self.store.versions(document_id)
 
-    def put(self, name, raw, target=None, version=None, *, recording=None, expected_snapshot=None):
+    def document_view(self):
+        self.access.principal()
+        return self.store.document_view()
+
+    def put(self, name, raw, target=None, version=None, *, recording=None, expected_snapshot=None,
+            expected_archive=None):
         self.access.principal()
         if target is not None and (not version or (target, version) not in self.snapshot()):
             forbid()
@@ -59,7 +64,8 @@ class RagWorkspace:
         if recording:
             job, reference = recording
             document = replace(document, metadata={**document.metadata, "recording": job, "transcript": reference})
-        return self.store.put(document, replace_version=version, expected_snapshot=expected_snapshot)
+        return self.store.put(document, replace_version=version, expected_snapshot=expected_snapshot,
+                              expected_archive=expected_archive)
 
     def archive_snapshot(self):
         self.access.principal()

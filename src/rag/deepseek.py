@@ -133,6 +133,17 @@ class DeepSeek:
             raise TimeoutError("Provider deadline")
         return bytes(data)
 
+    def _current_key(self):
+        if self.key_provider is None:
+            return self.require_key()
+        try:
+            value = self.key_provider()
+        except (OSError, ValueError):
+            raise DeepSeekError("missing_key", "Ключ недоступен") from None
+        if not isinstance(value, str):
+            raise DeepSeekError("missing_key", "Ключ недоступен")
+        return self.require_key(value)
+
     def complete(self, prompt, max_tokens, validator, scope, *, authorize=None):
         if not 1 <= max_tokens <= self.max_output or self.count(prompt) > self.max_input:
             raise DeepSeekError("size", "Запрос превышает лимит DeepSeek")
@@ -140,13 +151,14 @@ class DeepSeek:
         job = sha256(scope.encode() + b"\0" + original).hexdigest()
         prefix = scope.partition(":")[0]
         group = prefix if re.fullmatch(r"[a-f0-9]{64}|streamlit-grounded-v1", prefix) else ""
-        if self.key_provider:
-            value = self.key_provider()
-            if not isinstance(value, str):
-                raise DeepSeekError("missing_key", "Ключ недоступен")
-            key = self.require_key(value)
-        else:
-            key = self.require_key()
+        key = self._current_key()
+
+        def verify_access():
+            if authorize is not None:
+                authorize()
+            if self._current_key() != key:
+                raise DeepSeekError("key_changed", "Ключ изменился. Подтвердите новый запрос.")
+
         repair = False
         deadline = monotonic()+self.deadline if self.deadline is not None else None
         # A single temporary retry or one schema repair per invocation.
@@ -156,19 +168,17 @@ class DeepSeek:
             body = self.payload(prompt, max_tokens, repair=repair)
             if key in body.decode("utf-8") or key in prompt[0] or key in prompt[1]:
                 raise DeepSeekError("secret_in_input", "Запрос содержит секрет и заблокирован")
-            if authorize is not None:
-                authorize()
+            verify_access()
             attempt, cached = self.ledger.reserve(job, len(body) + FRAMING_ESTIMATE, max_tokens,
                                                   group=group, role=self.role)
             if cached is not None:
                 return validator(cached["content"]), dict(cached, cache_hit=True)
-            if authorize is not None:
-                try:
-                    authorize()
-                except Exception:
-                    # No HTTP attempt was made. Close the reservation before propagating denial.
-                    self.ledger.finish(attempt, "error", "access_denied")
-                    raise
+            try:
+                verify_access()
+            except Exception:
+                # No HTTP attempt was made. Close the reservation before propagating denial.
+                self.ledger.finish(attempt, "error", "access_denied")
+                raise
             if deadline is not None and monotonic() >= deadline:
                 self.ledger.finish(attempt, "error", "deadline_before_send")
                 raise DeepSeekError("timeout", "Provider deadline")

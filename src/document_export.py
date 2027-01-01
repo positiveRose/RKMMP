@@ -2,6 +2,7 @@ from datetime import datetime
 from hashlib import file_digest
 from pathlib import Path
 import json
+import os
 import re
 import uuid
 from src.models import Dialogue
@@ -88,6 +89,13 @@ def export_documents(dialogue: Dialogue, output_dir: Path, *, max_bytes=None, re
                 with path.open("rb") as stream:
                     digests[ext] = file_digest(stream, "sha256").hexdigest()
             manifest.write_text(json.dumps(digests, sort_keys=True), encoding="ascii")
+        if manual:
+            # The editor clears the SQLite draft only after this export succeeds.
+            from src.audio_jobs import sync_directory
+            for path in staged.iterdir():
+                with path.open("rb+") as stream:
+                    os.fsync(stream.fileno())
+            sync_directory(staged)
         staged.rename(folder)
     except BaseException:
         manifest.unlink(missing_ok=True)
@@ -96,4 +104,6 @@ def export_documents(dialogue: Dialogue, output_dir: Path, *, max_bytes=None, re
             path.unlink(missing_ok=True)
         staged.rmdir()
         raise
+    if manual:
+        sync_directory(output_dir)
     return {ext: folder / path.name for ext, path in paths.items()}

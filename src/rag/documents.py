@@ -11,6 +11,7 @@ from src.models import Dialogue, validate_interval
 
 MAX_FILE = 8 * 1024**2
 MAX_EXPANDED = 24 * 1024**2
+MAX_BLOCKS = 100_000
 
 
 def digest(data):
@@ -64,6 +65,8 @@ def assemble(name, raw, rows, document_id=None, source=None, metadata=None):
     blocks = []
     position = 0
     for value, fields in rows:
+        if len(blocks) >= MAX_BLOCKS or position + len(value) > MAX_EXPANDED:
+            raise ValueError("Слишком много фрагментов или слишком большой текст")
         blocks.append(Block(start=position, end=position + len(value), **fields))
         text_parts.append(value)
         position += len(value) + 1
@@ -109,7 +112,12 @@ def docx_text(raw):
                             seen.add(cell._tc)
                             yield from blocks(cell, depth + 1)
 
-    return list(blocks(WordDocument(BytesIO(raw))))
+    result = []
+    for value in blocks(WordDocument(BytesIO(raw))):
+        if len(result) >= MAX_BLOCKS:
+            raise ValueError("Слишком много фрагментов DOCX")
+        result.append(value)
+    return result
 
 
 def _reject_constant(value):
@@ -123,6 +131,8 @@ def _dialogue(name, raw, document_id):
     dialogue = Dialogue.from_dict(data)
     if type(dialogue.source) is not str or type(dialogue.speakers) is not dict:
         raise ValueError("Некорректный источник или говорящие Dialogue")
+    if any(type(name) is not str for name in dialogue.speakers.values()):
+        raise ValueError("Имя говорящего должно быть строкой")
     rows = []
     for index, segment in enumerate(dialogue.segments):
         original = data["segments"][index]
@@ -156,8 +166,12 @@ def load_document(name, raw, document_id=None):
         if suffix == ".json":
             document = _dialogue(name, raw, document_id)
         elif suffix in (".txt", ".docx"):
-            lines = (raw.decode("utf-8-sig").split("\n") if suffix == ".txt"
-                     else docx_text(raw))
+            if suffix == ".txt":
+                if raw.count(b"\n") >= MAX_BLOCKS:
+                    raise ValueError("Слишком много строк TXT")
+                lines = raw.decode("utf-8-sig").split("\n")
+            else:
+                lines = docx_text(raw)
             document = assemble(name, raw, ((line, {"id": f"paragraph:{i}"})
                                             for i, line in enumerate(lines)), document_id)
         else:

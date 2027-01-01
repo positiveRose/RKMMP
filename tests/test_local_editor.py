@@ -307,6 +307,30 @@ def test_first_index_cannot_publish_two_versions_of_one_recording(workspace, dia
     assert current.metadata["recording"] == job.id
 
 
+def test_editor_rejects_new_recording_link_with_same_content(workspace, dialogue):
+    from config import Settings
+    from src.rag.store import IndexChanged
+
+    store, _ = workspace
+    queue = store.audio.queue
+    key = queue.submit(store.access.identity, dialogue.source, b"synthetic", Settings(device="cpu"))
+    job = queue.claim("editor-test")
+    execution = Execution(queue, job, Event())
+    execution.export(lambda: export_documents(dialogue, execution.output))
+    queue.complete(job, *execution.export_reference)
+    changes = split(dialogue, {}, 0, 2, 1.275, "A", "B")
+    saved = store.publish(key, materialize(dialogue, changes), store.save_draft(key, 0, changes))
+    store.rag.put("transcript.json", store.audio.read(key, "json"))
+    docs, revision = store.rag.document_view()
+    snapshot = store.rag.store.snapshot(docs)
+    store.index(key)
+    assert store.rag.snapshot() == snapshot
+    with pytest.raises(IndexChanged):
+        store.index(saved, expected_snapshot=snapshot, expected_archive=revision)
+    current, = store.rag.documents()
+    assert store.source(current) == key
+
+
 def test_speaker_filter_after_edit_and_reindex(workspace, dialogue, monkeypatch):
     from config import Settings
     from src.rag.search import SearchFilter
