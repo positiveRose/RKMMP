@@ -9,7 +9,7 @@ import uuid
 
 from config import OUTPUTS
 from accept_sample import save, sha, inspect_dialogue
-from src.alignment import align, normalize_speakers, assign
+from src.alignment import align, bounded_speakers, normalize_speakers, assign
 from src.models import Dialogue, TranscriptSegment, Turn, Word
 
 
@@ -96,8 +96,7 @@ def main():
     export_check = inspect_dialogue(dialogue, export_paths, {'diarization': raw_diar, 'transcription': raw_asr})
     transcript = [TranscriptSegment(s['start'], s['end'], s['text'], [Word(**w) for w in s['words']])
                   for s in raw_asr['segments']]
-    regular, exclusive, labels = normalize_speakers([Turn(**t) for t in raw_diar['regular']],
-                                                   [Turn(**t) for t in raw_diar['exclusive']])
+    regular, exclusive, labels = bounded_speakers(raw_diar, dialogue.duration, [])
     settings = report['settings']
     replay = align(transcript, regular, exclusive, settings['merge_gap'], settings['min_speaker_coverage'])
     folder = OUTPUTS / ('diagnosis_' + datetime.now().strftime('%Y%m%d_%H%M%S_') + uuid.uuid4().hex)

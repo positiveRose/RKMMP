@@ -143,6 +143,9 @@ def test_mvp_evidence_requires_a_decision_or_proposal_with_confirmation():
     question = {"question_id": "demo", "answerability": "answerable", "reference_answer": "Две недели.",
                 "facts": [{"fact": "Срок проверки", "A": [[proposed], [confirmed], [restated]]}]}
     review = {"demo": {"evidence": [[[410], [310, 320]]]}}
+    assert review_reference(question, {"demo": {}})["review_status"] == "corpus_preliminary"
+    assert review_reference(question, {"demo": {"reference_answer": "Две недели."}})[
+        "review_status"] == "corpus_preliminary"
     audited = review_reference(question, review)
     assert audited["facts"][0]["A"] == [[restated], [proposed, confirmed]]
     assert question["facts"][0]["A"] == [[proposed], [confirmed], [restated]]
@@ -726,6 +729,53 @@ def test_authorization_checked_before_retry(tmp_path, monkeypatch, retry):
     assert len(observed) == 1
     assert all(row["state"] == "error" for row in ledger.summary())
     assert ledger.status()["budget"]["remaining_attempts"] == 1
+
+
+@pytest.mark.parametrize("change", ["removed", "rotated"])
+@pytest.mark.parametrize("when", ["retry", "reserved"])
+def test_key_change_blocks_sending(tmp_path, monkeypatch, change, when):
+    monkeypatch.setattr("src.rag.deepseek.sleep", lambda _: None)
+    client, ledger, observed = transport(tmp_path, [HTTPError(URL, 429, "", {}, BytesIO()), envelope(reply())])
+    path = tmp_path / "synthetic.key"
+    path.write_text(FAKE, encoding="ascii")
+    client.key_provider = lambda: path.read_text("ascii")
+
+    def change_key():
+        if change == "removed":
+            path.unlink()
+        else:
+            path.write_text("replacement-fixture", encoding="ascii")
+
+    def check():
+        if when == "reserved" and ledger.pending() and path.exists():
+            change_key()
+
+    if when == "retry":
+        monkeypatch.setattr("src.rag.deepseek.sleep", lambda _: change_key())
+    with pytest.raises(DeepSeekError):
+        client.complete(("system", "question"), 64, json.loads, "test", authorize=check)
+    assert len(observed) == (1 if when == "retry" else 0)
+    assert not ledger.pending()
+
+
+def test_access_revoked_after_reservation_closes_attempt_without_charge(tmp_path):
+    from src.access import Denied
+
+    client, ledger, observed = transport(tmp_path, [envelope(reply())], attempts=2)
+
+    def authorize():
+        if ledger.pending():
+            raise Denied("disabled")
+
+    with pytest.raises(Denied):
+        client.complete(("system", "question"), 64, json.loads, "test", authorize=authorize)
+    assert not observed
+    status = ledger.status()
+    assert not status["pending"]
+    assert status["budget"]["accounted_nanounits"] == 0
+    assert status["budget"]["remaining_attempts"] == 1
+    assert status["summary"][0]["state"] == "error"
+    assert status["summary"][0]["attempts"] == 1
 
 
 def test_aggregate_selects_factual_variant(tmp_path):

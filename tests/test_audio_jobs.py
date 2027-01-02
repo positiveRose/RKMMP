@@ -227,6 +227,9 @@ def test_task_deadline_and_retention_only_scratch(queue):
     original=q.input_file(running)
     unknown=directory/"unmanaged.wav"
     unknown.write_bytes(b"leave intact")
+    unrelated = directory / "original.wav"
+    unrelated.write_bytes(b"unrelated recording")
+    utime(unrelated, (100, 100))
     utime(file,(100,100))
     for _ in range(29):
         clock[0]+=2
@@ -241,6 +244,7 @@ def test_task_deadline_and_retention_only_scratch(queue):
     assert file.exists()
     assert prune(q.accounts,apply=True,clock=q.clock)==(1,13)
     assert not file.exists() and unknown.exists() and original.exists()
+    assert unrelated.read_bytes() == b"unrelated recording"
 
 
 def test_ffmpeg_rejects_audio_above_configured_duration(tmp_path):

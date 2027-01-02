@@ -9,7 +9,11 @@ from uuid import uuid4
 from src.rag.documents import Block, Document, digest, safe_name
 from src.rag.search import Dense, checked_vectors
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+
+
+class IndexChanged(ValueError):
+    """The displayed index no longer describes the record being updated."""
 
 
 class Store:
@@ -26,7 +30,7 @@ class Store:
                 return
         with self._connection(write=True) as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1, SCHEMA_VERSION):
+            if version not in (0, 1, 2, SCHEMA_VERSION):
                 raise ValueError("Несовместимая версия хранилища")
             db.execute("CREATE TABLE IF NOT EXISTS docs (id TEXT PRIMARY KEY, "
                        "file_hash TEXT UNIQUE NOT NULL, payload TEXT NOT NULL)")
@@ -39,10 +43,13 @@ class Store:
             db.execute("""CREATE TABLE IF NOT EXISTS document_versions (
                 document_id TEXT NOT NULL, version TEXT NOT NULL, payload TEXT NOT NULL,
                 PRIMARY KEY (document_id, version))""")
+            db.execute("CREATE TABLE IF NOT EXISTS document_revision (id INTEGER PRIMARY KEY CHECK(id=1), "
+                       "revision INTEGER NOT NULL)")
+            db.execute("INSERT OR IGNORE INTO document_revision VALUES (1, 0)")
             db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     @contextmanager
-    def _connection(self, write=False):
+    def _connection(self, write=False, *, document_change=False):
         if self._guard:
             self._guard(self.path)
         db = sqlite3.connect(self.path, timeout=15)
@@ -53,6 +60,8 @@ class Store:
                 if self._authorize_write is not nullcontext:
                     db.execute("PRAGMA busy_timeout=1000")
             yield db
+            if document_change:
+                db.execute("UPDATE document_revision SET revision=revision+1 WHERE id=1")
             if write:
                 # Prepare changes under the RAG lock, then authorize immediately
                 # before commit. Revocation and publication are serialized.
@@ -75,14 +84,41 @@ class Store:
             return tuple(self._unpack(row[0]) for row in
                          db.execute("SELECT payload FROM docs ORDER BY id"))
 
-    def put(self, document, *, replace_version=None):
-        with self._connection(write=True) as db:
+    def document_view(self):
+        """Read the displayed documents and their revision from one SQLite snapshot."""
+        with self._connection() as db:
+            db.execute("BEGIN")
+            revision = self._archive_snapshot(db)
+            docs = tuple(self._unpack(row[0]) for row in db.execute("SELECT payload FROM docs ORDER BY id"))
+            return docs, revision
+
+    def put(self, document, *, replace_version=None, expected_snapshot=None, expected_archive=None):
+        with self._connection(write=True, document_change=True) as db:
+            self._assert_archive(db, expected_archive)
+            if expected_snapshot is not None:
+                self._assert_snapshot(db, expected_snapshot)
+            # Attaching a recording to an imported JSON changes its metadata
+            # without changing the (id, file_hash) snapshot.
+            link = document.metadata.get("recording")
+            if link:
+                for (payload,) in db.execute("SELECT payload FROM docs WHERE id != ?", (document.id,)):
+                    if json.loads(payload)["metadata"].get("recording") == link:
+                        raise IndexChanged("Запись уже связана с другим документом")
             duplicate = db.execute("SELECT payload FROM docs WHERE file_hash=?",
                                    (document.file_hash,)).fetchone()
             if duplicate:
                 existing = self._unpack(duplicate[0])
                 if replace_version is not None and existing.id != document.id:
                     raise ValueError("Эти байты уже принадлежат другому документу")
+                if link:
+                    prior_link = existing.metadata.get("recording")
+                    if prior_link and prior_link != link:
+                        raise ValueError("Несовместимый источник записи")
+                    if existing.blocks != document.blocks or existing.text != document.text:
+                        raise ValueError("Этот файл уже импортирован в другом формате")
+                    existing = replace(existing, metadata=document.metadata)
+                    db.execute("UPDATE docs SET payload=? WHERE id=?",
+                               (json.dumps(asdict(existing), ensure_ascii=False), existing.id))
                 return existing, "duplicate"
             prior = db.execute("SELECT file_hash,payload FROM docs WHERE id=?", (document.id,)).fetchone()
             if prior and replace_version is None and document.id == document.file_hash:
@@ -103,7 +139,7 @@ class Store:
 
     def confirm_export_alias(self, document_id, filename):
         """Only call after provenance was matched explicitly by the operator."""
-        with self._connection(write=True) as db:
+        with self._connection(write=True, document_change=True) as db:
             row = db.execute("SELECT payload FROM docs WHERE id=?", (document_id,)).fetchone()
             if row is None:
                 raise ValueError("Документ отсутствует")
@@ -112,8 +148,22 @@ class Store:
             db.execute("UPDATE docs SET payload=? WHERE id=?",
                        (json.dumps(asdict(updated), ensure_ascii=False), document_id))
 
-    def delete(self, document_id, version):
-        with self._connection(write=True) as db:
+    @staticmethod
+    def _archive_snapshot(db):
+        # A document write can change the archive or metadata without changing file_hash.
+        return db.execute("SELECT revision FROM document_revision WHERE id=1").fetchone()[0]
+
+    def _assert_archive(self, db, expected):
+        if expected is not None and self._archive_snapshot(db) != expected:
+            raise IndexChanged("Документы или их версии изменились")
+
+    def archive_snapshot(self):
+        with self._connection() as db:
+            return self._archive_snapshot(db)
+
+    def delete(self, document_id, version, *, expected_archive=None):
+        with self._connection(write=True, document_change=True) as db:
+            self._assert_archive(db, expected_archive)
             removed = db.execute("DELETE FROM docs WHERE id=? AND file_hash=?",
                                  (document_id, version)).rowcount
             if removed:
@@ -219,4 +269,4 @@ class Store:
     def _assert_snapshot(db, snapshot):
         rows = db.execute("SELECT id,file_hash FROM docs ORDER BY id").fetchall()
         if rows != snapshot:
-            raise ValueError("Документы изменились во время индексации")
+            raise IndexChanged("Документы изменились во время индексации")

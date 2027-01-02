@@ -9,6 +9,17 @@ def test_segment_fallback_covers_acoustic_hypothesis():
     assert uncovered_turns(turns, [TranscriptSegment(0, 2, 'Да ага', [])], 2) == []
 
 
+def test_segment_fallback_warning_is_deduplicated_per_interval():
+    from src.diagnostics import MESSAGES, result_diagnostics
+
+    items = [dict(code="word_time_invalid", start=0, end=1), dict(code="segment_fallback", start=0, end=1)]
+    first = result_diagnostics({}, [], [], 4, items)
+    assert first["warnings"] == [MESSAGES["word_time_invalid"]]
+    assert first["alignment_diagnostics"] == items
+    items.append(dict(code="segment_fallback", start=2, end=3))
+    assert MESSAGES["segment_fallback"] in result_diagnostics({}, [], [], 4, items)["warnings"]
+
+
 def test_uncovered_parts_are_candidates_with_original_ids():
     turns = [Turn(0, 3, 'a')]
     result = uncovered_turns(turns, [TranscriptSegment(1, 2, 'Да')], 3)
@@ -48,3 +59,13 @@ def test_shared_diagnostics_keep_unplaced_text_and_skip_reason():
     assert details['unaligned_asr'] == [{'text': 'Ага'}]
     assert details['transcription_skipped'] == 'digital_silence'
     assert 'Текст ASR сохранён' in details['warnings'][0]
+
+
+def test_word_coverage_does_not_hide_unrecognized_acoustic_tail():
+    from src.models import Word
+
+    turns = [Turn(1, 2, "b")]
+    segment = TranscriptSegment(0, 2, "Да", [Word(0, .5, "Да")])
+    assert uncovered_turns(turns, [segment], 2) == [{"start": 1, "end": 2, "speaker": "b"}]
+    segment.text = "Да хорошо"
+    assert not uncovered_turns(turns, [segment], 2)

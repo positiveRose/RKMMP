@@ -26,6 +26,16 @@ def test_roundtrip(dialogue):
     assert Dialogue.from_dict(json.loads(json.dumps(dialogue.to_dict()))).to_dict() == dialogue.to_dict()
 
 
+def test_manual_export_sync_failure_does_not_publish(tmp_path, dialogue, monkeypatch):
+    def fail(_):
+        raise OSError("simulated flush error")
+
+    monkeypatch.setattr("os.fsync", fail)
+    with pytest.raises(OSError, match="simulated flush error"):
+        export_documents(dialogue, tmp_path, max_bytes=1024**2, revision_id="a"*32)
+    assert not list(tmp_path.iterdir())
+
+
 def test_export_readable_complete_and_no_overwrite(tmp_path, dialogue):
     first = export_documents(dialogue, tmp_path)
     contents = {k: p.read_bytes() for k, p in first.items()}

@@ -1,4 +1,5 @@
 """Durable audio admission, owner authorization and fenced transitions in SQLite."""
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 import json
@@ -9,7 +10,7 @@ from time import time
 from uuid import uuid4
 
 from src.access import ID, Denied, forbid, private_path
-from src.audio_processor import SUPPORTED
+from src.audio_processor import MEDIA_TIMELINE_REVISION, SUPPORTED
 from src.rag.documents import safe_name
 from src.storage_space import MIB, Requirement, SpaceError, check_space, temporary_storage
 
@@ -79,10 +80,11 @@ class Job:
     deadline: float | None
     result: str | None
     worker: str | None
+    manual_retries: int = 0
 
 
 _COLUMN_NAMES = ("id,owner,status,generation,attempts,max_attempts,stage,progress,error,"
-                 "settings,source_name,suffix,digest,duration_limit,deadline,result,worker")
+                 "settings,source_name,suffix,digest,duration_limit,deadline,result,worker,manual_retries")
 _TERMINAL = frozenset(("completed", "failed", "cancelled"))
 
 
@@ -177,14 +179,20 @@ class AudioQueue:
                             (owner, now - 60)).fetchone()[0]
         # An upload holds its source allowance while writing outside the SQLite lock.
         # Its workspace is reserved once, when the job becomes visible.
-        self._upload_table(db)
-        uploading, = db.execute("SELECT coalesce(sum(bytes),0) FROM audio_uploads").fetchone()
         if waiting >= self.limits.pending or owned >= self.limits.per_owner:
             raise JobRejected("queue_full")
         if recent >= self.limits.per_minute:
             raise JobRejected("rate_limit")
-        reserved = db.execute("SELECT coalesce(sum(reserve),0) FROM audio_jobs WHERE status IN "
-                              "('queued','running','retry_wait')").fetchone()[0]
+        self._space_for(db, reserve)
+
+    def _space_for(self, db, reserve):
+        self._upload_table(db)
+        uploading, = db.execute("SELECT coalesce(sum(bytes),0) FROM audio_uploads").fetchone()
+        reserved, = db.execute("SELECT coalesce(sum(reserve),0) FROM audio_jobs WHERE status IN "
+                              "('queued','running','retry_wait')").fetchone()
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='local_previews'").fetchone():
+            preview, = db.execute("SELECT coalesce(sum(bytes),0) FROM local_previews").fetchone()
+            reserved += preview
         self.check_storage(reserved + uploading + reserve)
 
     def disk_free(self):
@@ -199,6 +207,27 @@ class AudioQueue:
         except SpaceError:
             raise JobRejected("disk") from None
 
+    @contextmanager
+    def scratch(self, identity, size, *, cleanup=None, prepare=None):
+        """Reserve preview disk space against concurrent upload and job admission."""
+        key = uuid4().hex
+        with self.accounts.connection(write=True) as db:
+            owner = self.accounts._principal(db, identity).id
+            db.execute("CREATE TABLE IF NOT EXISTS local_previews (id TEXT PRIMARY KEY, owner TEXT NOT NULL,"
+                       " bytes INTEGER NOT NULL CHECK(bytes>0))")
+            self._space_for(db, size)
+            if prepare is not None:
+                prepare(key)
+            db.execute("INSERT INTO local_previews VALUES (?,?,?)", (key, owner, size))
+        try:
+            yield key
+        finally:
+            # Keep the durable reservation if cleanup fails, for the next recovery.
+            if cleanup is not None:
+                cleanup(key)
+            with self.accounts.connection(write=True) as db:
+                db.execute("DELETE FROM local_previews WHERE id=? AND owner=?", (key, owner))
+
     def submit(self, identity, name, payload, settings, request=None, *, correlation_id=None):
         if not 0 < len(payload) <= self.limits.upload_mib * 1024**2:
             raise JobRejected("size")
@@ -210,13 +239,18 @@ class AudioQueue:
             raise JobRejected("config")
         encoded = json.dumps(settings.to_dict(), sort_keys=True, ensure_ascii=False)
         digest = sha256(payload).hexdigest()
-        request = request or sha256((digest + suffix + encoded).encode()).hexdigest()
+        # A video decoded on an older timeline must not satisfy a new upload.
+        timeline = f":timeline:{MEDIA_TIMELINE_REVISION}" if suffix in (".mp4", ".mkv") else ""
+        request = request or sha256((digest + suffix + encoded + timeline).encode()).hexdigest()
         if not 1 <= len(request) <= 128:
             raise JobRejected("request")
         # Reserve source bytes before writing. A crash leaves a durable record
         # and a uniquely named pending file, never a published partial job.
         job = correlation_id if isinstance(correlation_id, str) and ID.fullmatch(correlation_id) else uuid4().hex
         reserved = self.limits.workspace_bytes
+        if settings.enhanced:
+            # Decoded and filtered PCM coexist during preparation. Retries may retain checkpoints.
+            reserved += (self.limits.duration * 32000 + 4096) * self.limits.attempts
         rejection = None
         with self.accounts.connection(write=True) as db:
             self.check_schema(db)
@@ -342,14 +376,15 @@ class AudioQueue:
                              (owner,key)).fetchone()
             if not row:
                 forbid()
-            if row[:2] != ("failed",0):
+            if row[0] not in ("failed", "cancelled") or row[1] != 0:
                 raise JobRejected("retry_unavailable")
             if os.getenv("RKMMP_AUDIO_CPU_ONLY") == "1" and json.loads(row[3])["device"] == "cuda":
                 raise JobRejected("config")
             self._capacity(db, owner, row[2])
             now = self.clock()
             db.execute("""UPDATE audio_jobs SET status='queued', ready=?, updated=?, done=NULL, error=NULL,
-                          manual_retries=1, attempts=0, cancel_requested=0 WHERE id=?""", (now,now,key))
+                          manual_retries=1, attempts=0, cancel_requested=0, stage=NULL, progress=0
+                          WHERE id=?""", (now,now,key))
             self._event(db, "manual_retry")
 
     def _transition(self, db, key, status, error, now, delay=0, result=None):

@@ -6,6 +6,7 @@ from src.child_environment import child_environment
 import uuid
 
 SUPPORTED = {'.wav', '.mp3', '.m4a', '.flac', '.mp4', '.mkv'}
+MEDIA_TIMELINE_REVISION = 1
 
 
 def ffmpeg_path():
@@ -26,6 +27,27 @@ def ffmpeg_path():
         raise RuntimeError('FFmpeg не найден. Установите imageio-ffmpeg или задайте FFMPEG_PATH.') from exc
 
 
+def check_pcm_header(path: Path, frames: int):
+    """Check that the internal PCM file was finalized, even if libsndfile tolerates truncation."""
+    size = path.stat().st_size
+    with path.open("rb") as stream:
+        header = stream.read(12)
+        if (header[:4] != b"RIFF" or header[8:] != b"WAVE"
+                or int.from_bytes(header[4:8], "little") != size - 8):
+            raise ValueError("Повреждён заголовок WAV.")
+        while stream.tell() < 4096:
+            chunk = stream.read(8)
+            if len(chunk) != 8:
+                break
+            length = int.from_bytes(chunk[4:], "little")
+            if chunk[:4] == b"data":
+                if length == frames * 2 and stream.tell() + length == size:
+                    return
+                break
+            stream.seek(length + length % 2, os.SEEK_CUR)
+    raise ValueError("Размер данных WAV не соответствует записи.")
+
+
 def prepare_audio(source: Path, directory: Path, *, max_duration=None, runner=None):
     import soundfile as sf
     source = Path(source).resolve()
@@ -37,11 +59,15 @@ def prepare_audio(source: Path, directory: Path, *, max_duration=None, runner=No
     target = directory / f'audio_{uuid.uuid4().hex}.wav'
     command = [ffmpeg_path(), '-nostdin', '-hide_banner', '-loglevel', 'error', '-n', '-i', str(source),
                '-map', '0:a:0', '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', str(target)]
+    if source.suffix.lower() in {".mp4", ".mkv"}:
+        # Keep the container timeline when the first audio packet starts after the video.
+        command[-1:-1] = ["-af", "aresample=16000:async=1:first_pts=0"]
     if max_duration is not None:
         # Restrict demuxing to supported local containers and cap the decoded output.
-        command[5:5] = ["-protocol_whitelist", "file,pipe", "-format_whitelist",
+        command[5:5] = ["-xerror", "-max_alloc", str(64 * 1024**2),
+                        "-protocol_whitelist", "file,pipe", "-format_whitelist",
                         "wav,mp3,mov,flac,matroska,webm"]
-        command[-1:-1] = ["-t", str(max_duration + .125)]
+        command[-1:-1] = ["-t", str(max_duration + .125), "-fs", str(int((max_duration + 1) * 32000))]
     try:
         if runner is None:
             done = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -58,6 +84,7 @@ def prepare_audio(source: Path, directory: Path, *, max_duration=None, runner=No
         raise RuntimeError('FFmpeg не смог прочитать аудиодорожку.')
     try:
         info = sf.info(target)
+        check_pcm_header(target, info.frames)
     except Exception:
         target.unlink(missing_ok=True)
         raise

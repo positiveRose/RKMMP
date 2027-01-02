@@ -122,3 +122,26 @@ def test_late_decoder_exception_is_not_a_success(decode):
         raise RuntimeError('decoder failed')
     with pytest.raises(RuntimeError, match='decoder failed'):
         decode(output())
+
+
+@pytest.mark.parametrize("second", [(.2, .5), (.1, .9)])
+def test_bad_word_order_preserves_complete_asr_text(decode, second):
+    source = Item(start=0, end=1, text="Да да", words=[
+        Item(start=.1, end=.9, word="Да", probability=.8),
+        Item(start=second[0], end=second[1], word=" да", probability=.7)])
+    result = decode([source])
+    assert result["segments"][0]["text"] == "Да да"
+    assert result["segments"][0]["words"] == []
+    assert result["diagnostics"][0]["code"] == "word_order_invalid"
+    assert len(result["raw_segments"][0]["words"]) == 2
+
+def test_automatic_language_on_digital_silence(tmp_path):
+    import soundfile as sf
+    from config import Settings
+    from src.transcription import transcribe
+
+    path = tmp_path / "silence.wav"
+    sf.write(path, [0.0] * 16000, 16000)
+    result = transcribe(path, Settings(language=None), "cpu")
+    assert result["language"] == "und" and result["skipped"] == "digital_silence"
+    assert result["segments"] == []

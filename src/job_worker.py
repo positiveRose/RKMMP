@@ -133,6 +133,9 @@ def main():
         queue.initialize()
         return
     queue.ready()
+    if os.getenv("RKMMP_AUTH_MODE") == "local":
+        from src.windows_stand import contain_native_processes
+        containment = contain_native_processes()
     stop=Event()
     for name in ("SIGINT","SIGTERM","SIGBREAK"):
         if hasattr(signal,name):

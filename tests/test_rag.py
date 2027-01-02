@@ -124,6 +124,92 @@ class TestProvider:
                           dtype=np.float32).reshape(-1, 2)
 
 
+def test_delete_rejects_changed_metadata_under_same_hash(tmp_path):
+    from dataclasses import replace
+    from src.rag.store import IndexChanged, Store
+
+    store = Store(tmp_path / "index.sqlite")
+    first = load_document("plan.txt", b"first revision")
+    store.put(first)
+    archive = store.archive_snapshot()
+    linked = replace(first, metadata={"recording": "synthetic-recording"})
+    store.put(linked)
+    with pytest.raises(IndexChanged):
+        store.delete(first.id, first.version, expected_archive=archive)
+    assert store.documents() == (linked,)
+
+
+def test_delete_rejects_rewritten_archive_under_same_hash(tmp_path):
+    from src.rag.store import IndexChanged, Store
+
+    store = Store(tmp_path / "index.sqlite")
+    first = load_document("plan.txt", b"first revision")
+    second = load_document("plan.txt", b"second revision", first.id)
+    store.put(first)
+    store.put(second, replace_version=first.version)
+    store.put(first, replace_version=second.version)
+    archive = store.archive_snapshot()
+    renamed = load_document("renamed.txt", b"second revision", first.id)
+    store.put(renamed, replace_version=first.version)
+    store.put(first, replace_version=second.version)
+    with pytest.raises(IndexChanged):
+        store.delete(first.id, first.version, expected_archive=archive)
+    assert store.versions(first.id) == (first, renamed)
+
+
+def test_import_rejects_non_text_speaker_names():
+    from src.models import Dialogue
+
+    data = Dialogue("sample.wav", "ru", 1, "fixture", {}, []).to_dict()
+    data["speakers"] = {"A": ["label"]}
+    data["segments"] = [{"start": 0, "end": 1, "text": "test", "speaker": "A"}]
+    with pytest.raises(ValueError):
+        load_document("dialogue.json", json.dumps(data).encode())
+
+
+def test_store_migrates_existing_document_database(tmp_path):
+    import sqlite3
+    from src.rag.store import Store, IndexChanged
+
+    db = tmp_path / "index.sqlite"
+    first = load_document("plan.txt", b"first revision")
+    store = Store(db)
+    store.put(first)
+    with sqlite3.connect(db) as conn:
+        conn.execute("DROP TABLE document_revision")
+        conn.execute("PRAGMA user_version=2")
+    reopened = Store(db)
+    docs, revision = reopened.document_view()
+    assert docs == (first,)
+    reopened.confirm_export_alias(first.id, "plan.docx")
+    with pytest.raises(IndexChanged):
+        reopened.put(first, expected_archive=revision)
+    assert reopened.documents()[0].aliases == ("plan.docx",)
+
+
+def test_import_bounds_paragraph_count(monkeypatch):
+    monkeypatch.setattr("src.rag.documents.MAX_BLOCKS", 3)
+    assert len(load_document("plan.txt", b"one\n\nthree").blocks) == 3
+    with pytest.raises(ValueError):
+        load_document("plan.txt", b"one\n\nthree\n")
+
+
+def test_delete_rechecks_archive_inside_write_transaction(tmp_path):
+    from src.rag.store import IndexChanged, Store
+
+    store = Store(tmp_path / "index.sqlite")
+    first = load_document("plan.txt", b"first revision")
+    store.put(first)
+    archive = store.archive_snapshot()
+    second = load_document("plan.txt", b"second revision", first.id)
+    store.put(second, replace_version=first.version)
+    store.put(first, replace_version=second.version)
+    with pytest.raises(IndexChanged):
+        store.delete(first.id, first.version, expected_archive=archive)
+    assert store.versions(first.id) == (first, second)
+    assert store.delete(first.id, first.version, expected_archive=store.archive_snapshot())
+
+
 def test_store_update_delete_and_dense_rollback(tmp_path):
     store = Store(tmp_path / "test.sqlite")
     a, b = text("red apples"), text("blue sky")
@@ -260,6 +346,76 @@ def test_ragas_id_integration_when_installed():
                                      "reference_context_ids": ["a", "c"]}]))
     assert rows[1]["IDBasedContextPrecision"]["value"] == pytest.approx(0.5)
     assert rows[1]["IDBasedContextRecall"]["value"] == pytest.approx(0.5)
+
+
+@pytest.mark.parametrize("operation", ["delete", "replace", "search", "archive"])
+def test_streamlit_rejects_stale_document_actions(monkeypatch, ui_rag_db, operation):
+    from streamlit.testing.v1 import AppTest
+    from src.rag.store import Store
+
+    store = Store(ui_rag_db)
+    monkeypatch.delenv("RKMMP_RAG_E5", raising=False)
+    monkeypatch.setenv("RKMMP_RAG_PROVIDER", "local")
+    store.put(load_document("original.txt", b"first revision of the schedule"))
+    original, = store.documents()
+    app = Path(__file__).resolve().parents[1] / "rag_app.py"
+    old = AppTest.from_file(app).run()
+    fresh = AppTest.from_file(app).run()
+    fresh.selectbox[0].set_value(original.id)
+    fresh.file_uploader[0].upload("original.txt", b"second revision of the schedule", "text/plain")
+    next(b for b in fresh.button if b.label == "Индексировать").click().run()
+    updated, = store.documents()
+    assert updated.id == original.id and updated.version != original.version
+    if operation == "archive":
+        updated, _ = store.put(original, replace_version=updated.version)
+        assert updated == original
+    calls = []
+    def record(*args, **kwargs):
+        calls.append(kwargs)
+        return store.current_snapshot(), [], None, [], None
+
+    monkeypatch.setattr("src.ui_search.search", record)
+    if operation == "search":
+        old.text_input[0].set_value("schedule")
+        next(b for b in old.button if b.label == "Найти").click().run()
+    else:
+        old.selectbox[0].set_value(original.id)
+        if operation == "replace":
+            old.file_uploader[0].upload("stale.txt", b"stale revision of the schedule", "text/plain")
+        action = "Индексировать" if operation == "replace" else "Удалить выбранный документ"
+        next(b for b in old.button if b.label == action).click().run()
+    assert not old.exception
+    assert store.documents() == (updated,)
+    assert not calls
+    assert any("измен" in msg.value.lower() for msg in old.warning)
+    assert len(store.versions(original.id)) == 2
+    if operation == "search":
+        assert not any(b.label == "Найти" for b in old.button)
+        old.run()
+        assert not calls
+        next(b for b in old.button if b.label == "Подтвердить список документов").click().run()
+        assert not calls
+        old.text_input[0].set_value("schedule")
+        next(b for b in old.button if b.label == "Найти").click().run()
+        assert len(calls) == 1
+        assert calls[0]["expected_snapshot"] == store.current_snapshot()
+    if operation == "delete":
+        old.selectbox[0].set_value(original.id)
+        next(b for b in old.button if b.label == "Удалить выбранный документ").click().run()
+        assert store.documents() == (updated,)
+        fresh.selectbox[0].set_value(original.id)
+        fresh.file_uploader[0].clear().upload("original.txt", b"third revision of the schedule", "text/plain")
+        next(b for b in fresh.button if b.label == "Индексировать").click().run()
+        third, = store.documents()
+        assert third.version != updated.version
+        next(b for b in old.button if b.label == "Подтвердить список документов").click().run()
+        assert store.documents() == (third,)
+        assert any("измен" in msg.value.lower() for msg in old.warning)
+        next(b for b in old.button if b.label == "Подтвердить список документов").click().run()
+        assert store.documents() == (third,)
+        old.selectbox[0].set_value(original.id)
+        next(b for b in old.button if b.label == "Удалить выбранный документ").click().run()
+        assert not store.documents()
 
 
 def test_streamlit_search_rerun_and_delete(tmp_path, monkeypatch, ui_rag_db):

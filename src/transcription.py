@@ -1,6 +1,6 @@
 from dataclasses import asdict, is_dataclass
 import math
-from src.models import TranscriptSegment, Word, word_text_parts
+from src.models import TranscriptSegment, Word, invalid_word_order, word_text_parts
 
 
 def finite_number(value):
@@ -29,7 +29,7 @@ def transcribe(audio_path, settings, device):
         raise ValueError('Транскрибация принимает подготовленный mono WAV 16 кГц.')
     duration = len(samples) / rate
     if not samples.any():
-        return {'segments': [], 'language': settings.language, 'device': 'not_used',
+        return {'segments': [], 'language': settings.language or 'und', 'device': 'not_used',
                 'compute_type': 'not_used', 'skipped': 'digital_silence'}
     from src.runtime import configure_cuda_dlls
     configure_cuda_dlls()
@@ -78,7 +78,7 @@ def transcribe(audio_path, settings, device):
             clipped = max(start, a), min(end, b)
             if clipped != (a, b):
                 diagnostics.append({'code': 'word_time_clipped', 'start': clipped[0], 'end': clipped[1]})
-            if words and clipped[0] < words[-1].start:
+            if words and invalid_word_order(words[-1], *clipped):
                 reason = 'word_order_invalid'
                 break
             probability = finite_number(w.probability)
